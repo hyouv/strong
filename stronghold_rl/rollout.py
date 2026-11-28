@@ -46,6 +46,7 @@ from .codec import (
     TYPE_INFO_READY,
     TYPE_MOVE,
     TYPE_READY,
+    NO_ARG,
     ActionMaskSpec,
     FastActionDecoder,
     encode_frame_into,
@@ -147,6 +148,61 @@ def prep_state_signature(frame: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 _prep_state_signature_local = prep_state_signature
+
+
+def mask_repeated_cycle_actions(
+    mask_spec: ActionMaskSpec,
+    tried_actions: set[tuple[int, int, int, int]],
+) -> tuple[ActionMaskSpec, bool]:
+    """Remove tried MOVE/FREEZE leaves, pruning empty prefixes without mutating the input."""
+    tm = bytearray(mask_spec.type_mask_bytes)
+    src_keys = {key: list(values) for key, values in mask_spec.src_keys.items()}
+    tgt_keys = {key: list(values) for key, values in mask_spec.tgt_keys.items()}
+    opt_bits = dict(mask_spec.opt_bits)
+    changed = False
+    for kind, src, tgt, opt in sorted(tried_actions):
+        if kind not in (TYPE_MOVE, TYPE_FREEZE) or not tm[kind]:
+            continue
+        if src == NO_ARG:
+            if src_keys.get(kind):
+                continue
+            tm[kind] = 0
+        else:
+            if src not in src_keys.get(kind, ()):
+                continue
+            if tgt == NO_ARG:
+                if tgt_keys.get((kind, src)):
+                    continue
+                src_keys[kind].remove(src)
+            else:
+                key2, key3 = (kind, src), (kind, src, tgt)
+                if tgt not in tgt_keys.get(key2, ()):
+                    continue
+                bits = opt_bits.get(key3, 0)
+                if opt == NO_ARG:
+                    if bits:
+                        continue
+                else:
+                    if opt < 0 or not bits & (1 << opt):
+                        continue
+                    bits &= ~(1 << opt)
+                    if bits:
+                        opt_bits[key3] = bits
+                        changed = True
+                        continue
+                opt_bits.pop(key3, None)
+                tgt_keys[key2].remove(tgt)
+                if not tgt_keys[key2]:
+                    tgt_keys.pop(key2)
+                    src_keys[kind].remove(src)
+            if not src_keys[kind]:
+                src_keys.pop(kind)
+                tm[kind] = 0
+        changed = True
+    # Keep the original legal set if there is no alternative action.
+    if not changed or not any(tm):
+        return mask_spec, False
+    return ActionMaskSpec(bytes(tm), src_keys, tgt_keys, opt_bits, mask_spec.num_bands), True
 
 
 def mask_cycle_action_types(mask_spec: ActionMaskSpec) -> tuple[ActionMaskSpec, bool]:
@@ -265,6 +321,8 @@ def _actor_worker_main(
         ep_prev_round = -1
         ep_prev_lp = -1
         ep_seen_sigs: dict[tuple[Any, ...], int] = {}
+        ep_cycle_actions: dict[tuple[Any, ...], set[tuple[int, int, int, int]]] = {}
+        cur_prep_sig: tuple[Any, ...] | None = None
         cur_dec: FastActionDecoder | None = None
         cur_decision_id = -1
         cur_phase = ""
@@ -274,6 +332,7 @@ def _actor_worker_main(
         max_prep_steps = 80
         max_total_steps = 0
         break_cycles = False
+        cycle_break_mode = "stochastic"
         track_repeat_states = False
         timeout_penalized_round = False
         ep_ban_band_idxs: frozenset[int] = frozenset()
@@ -285,6 +344,7 @@ def _actor_worker_main(
         def _advance_frame(frame: dict[str, Any]) -> None:
             nonlocal client, ep_steps, ep_prep_steps, ep_prev_round, ep_prev_lp
             nonlocal cur_dec, cur_decision_id, cur_phase, has_transition, timeout_penalized_round
+            nonlocal cur_prep_sig
 
             pending_r_delta = 0
             pending_lp_lost = 0
@@ -326,16 +386,19 @@ def _actor_worker_main(
                     pending_lp_lost += max(0, ep_prev_lp - lp)
                     ep_prep_steps = 0
                     ep_seen_sigs.clear()
+                    ep_cycle_actions.clear()
                     timeout_penalized_round = False
                 elif rnd != ep_prev_round:
                     ep_prep_steps = 0
                     ep_seen_sigs.clear()
+                    ep_cycle_actions.clear()
                     timeout_penalized_round = False
 
                 ep_prev_round = rnd
                 ep_prev_lp = lp
 
                 phase = frame["phase"]
+                cur_prep_sig = None
                 # Encode directly into SharedMemory NumPy buffers (zero PyTorch Tensor allocation)
                 dec = encode_frame_into(frame, catalog, cat_slot, cont_slot, valid_slot, prep_steps=ep_prep_steps)
 
@@ -364,16 +427,18 @@ def _actor_worker_main(
                         mode_ban_band_idxs=ep_mode_ban_band_idxs,
                     )
 
-                # Local fast-path 2: deterministic eval cycle-breaker
+                # Local fast-path 2: greedy eval cycle-breaker
                 # Because `prep_steps` is an observed feature, 1-3 revisits can be legitimate repositioning
                 # before the policy shifts to BUY/REFRESH/EQUIP. Only intervene on genuine stuck loops:
-                #   visits 4..5 -> stochastic escape (T=0.7) without banning MOVE
+                #   visits 4..5 -> stochastic escape (T=0.7), or mask tried MOVE/FREEZE leaves
                 #   visits 6..7 -> mask oscillating MOVE/FREEZE
                 #   visits >= 8 -> hard-unblock via READY
                 if break_cycles and phase == "PREP":
                     sig = prep_state_signature(frame)
                     visits = ep_seen_sigs.get(sig, 0)
                     ep_seen_sigs[sig] = visits + 1
+                    if cycle_break_mode == "deterministic":
+                        cur_prep_sig = sig
                     if visits >= 8 and dec.mask_spec.type_mask_bytes[TYPE_READY]:
                         cycle_delta += 1
                         action_key = dec.decode(TYPE_READY)
@@ -382,7 +447,17 @@ def _actor_worker_main(
                         assert client is not None
                         frame = client.step(frame["decision_id"], action_key, policy_version=0)
                         continue
-                    if visits >= 6:
+                    if cycle_break_mode == "deterministic":
+                        req_det, req_temp = True, 0.0
+                        masked = False
+                        if visits >= 6:
+                            obs_mask_spec, masked = mask_cycle_action_types(obs_mask_spec)
+                        if visits >= 4 and not masked:
+                            obs_mask_spec, masked = mask_repeated_cycle_actions(
+                                obs_mask_spec, ep_cycle_actions.get(sig, set()),
+                            )
+                        cycle_delta += int(masked)
+                    elif visits >= 6:
                         cycle_delta += 1
                         obs_mask_spec, masked = mask_cycle_action_types(obs_mask_spec)
                         if visits >= 7 or not masked:
@@ -432,6 +507,7 @@ def _actor_worker_main(
                 max_prep_steps = int(cfg["max_prep_steps"])
                 max_total_steps = int(cfg["max_total_steps"])
                 break_cycles = bool(cfg["break_cycles"])
+                cycle_break_mode = str(cfg.get("cycle_break_mode", "stochastic"))
                 track_repeat_states = bool(cfg.get("track_repeat_states", False))
                 base_det = bool(cfg["deterministic"])
                 base_temp = float(cfg["temperature"])
@@ -458,6 +534,8 @@ def _actor_worker_main(
                 ep_prev_round = -1
                 ep_prev_lp = -1
                 ep_seen_sigs.clear()
+                ep_cycle_actions.clear()
+                cur_prep_sig = None
                 timeout_penalized_round = False
                 cur_dec = None
                 cur_decision_id = -1
@@ -487,6 +565,8 @@ def _actor_worker_main(
                     action_key = cur_dec.decode(a_type, a_src, a_tgt, a_opt)
                     has_transition = True
                     if cur_phase == "PREP":
+                        if cur_prep_sig is not None and a_type in (TYPE_MOVE, TYPE_FREEZE):
+                            ep_cycle_actions.setdefault(cur_prep_sig, set()).add((a_type, a_src, a_tgt, a_opt))
                         ep_prep_steps += 1
                     ep_steps += 1
                     assert client is not None
@@ -957,6 +1037,7 @@ class AsyncActorPool:
         deterministic: bool = True,
         temperature: float = 0.0,
         break_cycles: bool = True,
+        cycle_break_mode: str = "stochastic",
         max_prep_steps_per_round: int = 80,
         max_total_steps: int = 3000,
         min_batch: int | None = None,
@@ -966,6 +1047,10 @@ class AsyncActorPool:
         """Run asynchronous parallel solo evaluation with dynamic GPU batching."""
         if self._closed:
             raise RuntimeError("AsyncActorPool is closed")
+        if cycle_break_mode not in ("stochastic", "deterministic"):
+            raise ValueError("cycle_break_mode must be stochastic or deterministic")
+        if break_cycles and cycle_break_mode == "deterministic" and (not deterministic or temperature > 0):
+            raise ValueError("Deterministic cycle breaking requires greedy evaluation")
         total_eps = len(seeds)
         if total_eps == 0:
             return {
@@ -988,6 +1073,7 @@ class AsyncActorPool:
             "max_prep_steps": max_prep_steps_per_round,
             "max_total_steps": max_total_steps,
             "break_cycles": break_cycles,
+            "cycle_break_mode": cycle_break_mode,
             "deterministic": use_det,
             "temperature": float(temperature if temperature > 0.0 else (0.0 if use_det else 1.0)),
         }
