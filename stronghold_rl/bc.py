@@ -154,7 +154,8 @@ class BCDataset:
     @classmethod
     def load(cls, path: str | Path) -> BCDataset:
         raw = torch.load(path, map_location="cpu", weights_only=True)
-        return cls(**raw)
+        tensor_fields = {k: raw[k] for k in cls.__dataclass_fields__ if k in raw}
+        return cls(**tensor_fields)
 
 
 def merge_bc_datasets(

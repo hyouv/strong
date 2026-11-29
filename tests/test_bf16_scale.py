@@ -93,7 +93,12 @@ def test_d384_l8_param_count_and_bc_ppo_amp_flag_smoke(tmp_path: Path, capsys: p
         has_opt=torch.zeros(n, dtype=torch.bool),
         returns=torch.linspace(-1.0, 1.0, n),
     )
-    hist = train_bc(small, ds, epochs=1, batch_size=4, device="cpu", amp_bf16=True, verbose=False)
+    # Dataset caches with auxiliary _metadata dicts must load cleanly
+    ds_meta_path = tmp_path / "ds_with_meta.pt"
+    torch.save({**ds.__dict__, "_metadata": {"schema_version": 2, "opening_policy": "balanced-v1"}}, ds_meta_path)
+    ds_loaded = BCDataset.load(ds_meta_path)
+    assert len(ds_loaded) == n
+    hist = train_bc(small, ds_loaded, epochs=1, batch_size=4, device="cpu", amp_bf16=True, verbose=False)
     assert len(hist) == 1 and torch.isfinite(torch.tensor(hist[0]["loss"]))
 
     init_ckpt = tmp_path / "small_init.pt"
