@@ -33,7 +33,7 @@ from .bc import (
 )
 from .catalog import GameCatalog, get_catalog
 from .codec import TYPE_BAND, TYPE_BAND_SKIP, TYPE_BOND_GROUP, encode_frame
-from .model import PolicyConfig, StepMasks, StrongholdPolicyNet
+from .model import PolicyConfig, StepMasks, StrongholdPolicyNet, amp_autocast, resolve_amp_dtype
 from .rollout import (
     LP_LOSS_MODES,
     STRATEGIC_ACTION_TYPES,
@@ -79,6 +79,7 @@ class PPOConfig:
     ppo_epochs: int = 2
     minibatch_size: int = 512
     ref_eval_batch_size: int = 1024
+    amp_bf16: bool = False            # enable CUDA bfloat16 autocast (keeps logits/losses/master weights in fp32)
     max_prep_steps_per_round: int = 80
     # Reward shaping (solo curriculum)
     step_penalty: float = -0.0005
@@ -287,6 +288,7 @@ def _compute_ref_log_probs_batched(
     *,
     chunk_size: int = 1024,
     device: torch.device | str = "cpu",
+    amp_bf16: bool = False,
 ) -> torch.Tensor:
     """Evaluate frozen BC reference policy log_probs in large GPU minibatches."""
     ref_model.eval()
@@ -313,7 +315,8 @@ def _compute_ref_log_probs_batched(
     for start in range(0, n, chunk_size):
         end = min(start + chunk_size, n)
         mb = {k: batch[k][start:end].to(device, non_blocking=True) for k in keys}
-        lp = ref_model.evaluate_batch(mb)["log_prob"].detach().cpu()
+        with amp_autocast(device, amp_bf16):
+            lp = ref_model.evaluate_batch(mb)["log_prob"].detach().cpu()
         out_chunks.append(lp)
     return torch.cat(out_chunks, dim=0)
 
@@ -422,6 +425,7 @@ def _finalize_ppo_batch(
             batch,
             chunk_size=cfg.ref_eval_batch_size,
             device=device,
+            amp_bf16=cfg.amp_bf16,
         )
     else:
         batch["ref_log_prob"] = old_log_prob.clone()
@@ -504,6 +508,7 @@ def collect_ppo_rollouts(
                 min_batch=min_batch if min_batch > 0 else None,
                 batch_timeout_ms=batch_timeout_ms,
                 device=device,
+                amp_bf16=cfg.amp_bf16,
             )
 
         if pool is not None:
@@ -666,6 +671,7 @@ def collect_ppo_rollouts(
                     deterministic=False,
                     temperature=sampling_temperature,
                     device=device,
+                    amp_bf16=cfg.amp_bf16,
                 )
                 for w, frame, enc, act in zip(batch_workers, batch_frames, batch_encs, acts):
                     a_type, a_src, a_tgt, a_opt = act["action_tuple"]
@@ -872,7 +878,8 @@ def ppo_update(
                 idx = perm[start : start + c.minibatch_size]
                 mb = {k: v[idx].to(device, non_blocking=True) for k, v in rollout.items()}
 
-                out = model.evaluate_batch(mb)
+                with amp_autocast(device, c.amp_bf16):
+                    out = model.evaluate_batch(mb)
                 new_lp = out["log_prob"]
                 old_lp = mb["old_log_prob"]
                 adv = mb["advantages"]
@@ -915,8 +922,10 @@ def ppo_update(
                     # Use all openings, not the few that happen to land in this
                     # transition minibatch. This avoids PREP dilution and noisy
                     # minibatch balance targets. It shares the PPO optimizer step.
+                    with amp_autocast(device, c.amp_bf16):
+                        opening_lp = model.band_log_probs(opening_batch)
                     diversity_loss, marginal_lp = band_diversity_loss(
-                        model.band_log_probs(opening_batch), opening_batch["band_mask"]
+                        opening_lp, opening_batch["band_mask"]
                     )
                     with torch.no_grad():
                         sum_band_marginal_ent += float(-(marginal_lp.exp() * marginal_lp).sum())
@@ -1061,6 +1070,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--boss-weights", type=str, default="", help="Prioritized target-mode boss multipliers, e.g. 'boss_17:3,boss_4:2,boss_12:2'")
     parser.add_argument("--seed", type=int, default=20000)
     parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<idx>")
+    parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast for rollouts, ref eval, and PPO updates (keeps logits/losses in fp32)")
     parser.add_argument("--eval-episodes", type=int, default=32)
     parser.add_argument("--eval-every", type=int, default=5, help="Run held-out evaluation every N updates (0=end only)")
     parser.add_argument("--eval-seed-start", type=int, default=9000)
@@ -1089,6 +1099,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     tier1_ban_bands = parse_id_list(args.tier1_ban_bands)
     ban_bond_groups = parse_id_list(args.ban_bond_groups)
     device = resolve_device(args.device)
+    amp_active = resolve_amp_dtype(device, args.amp_bf16) is not None
     print(
         f"Using device: {describe_device(device)} | modes={modes}"
         + (f" | mix={mix_modes} ({args.mix_ratio_start:.2f}->{args.mix_ratio_end:.2f})" if mix_modes else "")
@@ -1098,6 +1109,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         + (f" | ban_bonds={ban_bond_groups}@{args.ban_bond_group_prob:.2f}" if (ban_bond_groups and args.ban_bond_group_prob > 0.0) else "")
         + (f" | lp_loss={args.lp_loss_penalty}({args.lp_loss_mode})" if args.lp_loss_mode != "absolute" else "")
         + (" | opening_mc_adv=on" if args.opening_mc_adv else "")
+        + (
+            " | amp=bf16"
+            if amp_active
+            else (f" | amp=fp32 (bf16 unavailable on {device})" if args.amp_bf16 else "")
+        )
         + (
             f" | critic_lr_mult={args.critic_lr_mult:g} critic_lr_min={args.critic_lr_min:.1e}"
             if (args.critic_lr_mult != 1.0 or args.critic_lr_min > 0.0)
@@ -1161,6 +1177,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         kl_coef=args.kl_coef if ref_model is not None else 0.0,
         target_kl=args.target_kl,
         minibatch_size=args.minibatch_size,
+        amp_bf16=args.amp_bf16,
         step_penalty=args.step_penalty,
         prep_timeout_penalty=args.prep_timeout_penalty,
         repeat_state_penalty=args.repeat_state_penalty,
@@ -1218,6 +1235,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             use_async_pool=not args.sync_rollout,
             min_batch=args.min_batch,
             batch_timeout_ms=args.batch_timeout_ms,
+            amp_bf16=args.amp_bf16,
         )
         print(f"[{label}] live eval: {json.dumps(ev, ensure_ascii=False)}", flush=True)
         score = (float(ev["win_rate"]), float(ev.get("hidden_clear_rate", 0.0)), float(ev["avg_rounds_passed"]))

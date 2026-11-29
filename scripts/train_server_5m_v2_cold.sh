@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pure PPO cold start for the enriched-feature model. No expert data or BC training.
-# Random 5M weights -> L1-4 PPO -> existing L5-8 / L9-14 / L15-20 PPO curriculum.
+# Random 14.06M (d384 L8 ff1024) weights + CUDA bf16 -> L1-4 PPO -> L5-8 / L9-14 / L15-20 PPO curriculum.
 set -euo pipefail
 
 usage() {
@@ -81,11 +81,12 @@ export ABYSS_INIT_CKPT="${HARD_BEST_CKPT}"
 export LOG_FILE="${LOG_FILE:-logs/v2feat_cold_${RUN_ID}_${STAGE}.log}"
 
 export DEVICE="${DEVICE:-cuda:0}"
-export D_MODEL="${D_MODEL:-256}"
+export D_MODEL="${D_MODEL:-384}"
 export N_HEADS="${N_HEADS:-8}"
-export N_LAYERS="${N_LAYERS:-6}"
-export DIM_FF="${DIM_FF:-640}"
+export N_LAYERS="${N_LAYERS:-8}"
+export DIM_FF="${DIM_FF:-1024}"
 export DROPOUT=0.0
+export AMP_BF16="${AMP_BF16:-1}"
 export PPO_WORKERS="${PPO_WORKERS:-60}"
 export PPO_EPISODES_PER_UPDATE="${PPO_EPISODES_PER_UPDATE:-120}"
 export PPO_MIN_BATCH="${PPO_MIN_BATCH:-24}"
@@ -152,6 +153,7 @@ easy_command=(
   --save-every "${SAVE_EVERY}" --out "${EASY_CKPT}" --best-out "${EASY_BEST_CKPT}"
 )
 if [[ "${PPO_OPENING_MC_ADV}" == 1 ]]; then easy_command+=(--opening-mc-adv); fi
+if [[ "${AMP_BF16}" == 1 ]]; then easy_command+=(--amp-bf16); fi
 if [[ "${EVAL_BREAK_CYCLES}" == 0 ]]; then easy_command+=(--no-break-cycles); fi
 
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

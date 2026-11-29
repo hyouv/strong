@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-End 5.08M Solo Training Pipeline (Zero-Arch Feature Set v2, Anti-Collapse Curriculum)
+# End-to-End 14.06M Solo Training Pipeline (Feature Set v2, d384 L8 ff1024 + CUDA bf16, Anti-Collapse Curriculum)
 #
 # Trains from scratch on the enriched observation features (121 tokens x 12 cat x 28 cont, 6 sub-opts):
 #   Stage 1 (bc):     Unified BC cold-start on mode_single_1..8 (ALL 10 maps, ALL 26 bonds / 10 core bonds,
@@ -67,13 +67,14 @@ export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
 
-# ---- Hardware & 5.08M Model Architecture (zero arch change) ----------------------------------------
+# ---- Hardware & 14.06M Model Architecture (d384 L8 ff1024 + CUDA bf16 AMP) -------------------------
 DEVICE="${DEVICE:-cuda:0}"
-D_MODEL="${D_MODEL:-256}"
+D_MODEL="${D_MODEL:-384}"
 N_HEADS="${N_HEADS:-8}"
-N_LAYERS="${N_LAYERS:-6}"
-DIM_FF="${DIM_FF:-640}"
+N_LAYERS="${N_LAYERS:-8}"
+DIM_FF="${DIM_FF:-1024}"
 DROPOUT="${DROPOUT:-0.12}"
+AMP_BF16="${AMP_BF16:-1}"
 
 # ---- Shared High-Throughput AsyncActorPool & Anti-Collapse PPO Defaults ----------------------------
 PPO_WORKERS="${PPO_WORKERS:-60}"
@@ -113,13 +114,13 @@ BC_WORKERS="${BC_WORKERS:-60}"
 BC_ENCODE_WORKERS="${BC_ENCODE_WORKERS:-32}"
 BC_EPOCHS="${BC_EPOCHS:-20}"
 BC_BATCH_SIZE="${BC_BATCH_SIZE:-512}"
-BC_LR="${BC_LR:-8e-4}"
+BC_LR="${BC_LR:-6e-4}"
 BC_WEIGHT_DECAY="${BC_WEIGHT_DECAY:-1e-2}"
 BC_LABEL_SMOOTHING="${BC_LABEL_SMOOTHING:-0.10}"  # softer opening logits prevent premature collapse in PPO
 BC_VAL_RATIO="${BC_VAL_RATIO:-0.1}"
 BC_SEED="${BC_SEED:-100000}"
 BC_DATASET_CACHE="${BC_DATASET_CACHE:-data/v2feat_solo_1_8_${BC_EPISODES}ep.pt}"
-BC_CKPT="${BC_CKPT:-checkpoints/v2feat_bc_5m_solo_1_8_${BC_EPISODES}ep.pt}"
+BC_CKPT="${BC_CKPT:-checkpoints/v2feat_bc_14m_solo_1_8_${BC_EPISODES}ep.pt}"
 
 # ---- Stage 2: NORMAL Curriculum PPO (mode_single_5..8 + L1..4 replay) ------------------------------
 NORMAL_UPDATES="${NORMAL_UPDATES:-360}"
@@ -144,8 +145,8 @@ NORMAL_HIDDEN_CLEAR_BONUS="${NORMAL_HIDDEN_CLEAR_BONUS:-0.5}"
 NORMAL_SEED="${NORMAL_SEED:-210000}"
 NORMAL_EVAL_EPISODES="${NORMAL_EVAL_EPISODES:-64}"
 NORMAL_EVAL_SEED_START="${NORMAL_EVAL_SEED_START:-19000}"
-NORMAL_CKPT="${NORMAL_CKPT:-checkpoints/v2feat_ppo_5m_solo_t2_last.pt}"
-NORMAL_BEST_CKPT="${NORMAL_BEST_CKPT:-checkpoints/v2feat_ppo_5m_solo_t2_best.pt}"
+NORMAL_CKPT="${NORMAL_CKPT:-checkpoints/v2feat_ppo_14m_solo_t2_last.pt}"
+NORMAL_BEST_CKPT="${NORMAL_BEST_CKPT:-checkpoints/v2feat_ppo_14m_solo_t2_best.pt}"
 
 # ---- Stage 3: HARD Curriculum PPO (mode_single_9..14 + L1..8 replay) -------------------------------
 HARD_UPDATES="${HARD_UPDATES:-240}"
@@ -169,8 +170,8 @@ HARD_HIDDEN_CLEAR_BONUS="${HARD_HIDDEN_CLEAR_BONUS:-0.5}"
 HARD_SEED="${HARD_SEED:-410000}"
 HARD_EVAL_EPISODES="${HARD_EVAL_EPISODES:-72}"
 HARD_EVAL_SEED_START="${HARD_EVAL_SEED_START:-29000}"
-HARD_CKPT="${HARD_CKPT:-checkpoints/v2feat_ppo_5m_solo_t3_hard_last.pt}"
-HARD_BEST_CKPT="${HARD_BEST_CKPT:-checkpoints/v2feat_ppo_5m_solo_t3_hard_best.pt}"
+HARD_CKPT="${HARD_CKPT:-checkpoints/v2feat_ppo_14m_solo_t3_hard_last.pt}"
+HARD_BEST_CKPT="${HARD_BEST_CKPT:-checkpoints/v2feat_ppo_14m_solo_t3_hard_best.pt}"
 
 # ---- Stage 4: ABYSS Curriculum PPO (mode_single_15..20 + L1..14 replay) ----------------------------
 ABYSS_UPDATES="${ABYSS_UPDATES:-500}"
@@ -201,8 +202,8 @@ ABYSS_BAN_BOND_GROUP_PROB="${ABYSS_BAN_BOND_GROUP_PROB:-0.0}"
 ABYSS_SEED="${ABYSS_SEED:-610000}"
 ABYSS_EVAL_EPISODES="${ABYSS_EVAL_EPISODES:-240}"
 ABYSS_EVAL_SEED_START="${ABYSS_EVAL_SEED_START:-39000}"
-ABYSS_CKPT="${ABYSS_CKPT:-checkpoints/v2feat_ppo_5m_solo_t4_abyss_last.pt}"
-ABYSS_BEST_CKPT="${ABYSS_BEST_CKPT:-checkpoints/v2feat_ppo_5m_solo_t4_abyss_best.pt}"
+ABYSS_CKPT="${ABYSS_CKPT:-checkpoints/v2feat_ppo_14m_solo_t4_abyss_last.pt}"
+ABYSS_BEST_CKPT="${ABYSS_BEST_CKPT:-checkpoints/v2feat_ppo_14m_solo_t4_abyss_best.pt}"
 
 # ---- Evaluation & Checkpointing --------------------------------------------------------------------
 EVAL_EVERY="${EVAL_EVERY:-20}"
@@ -220,19 +221,24 @@ if [[ "${PPO_OPENING_MC_ADV}" == "1" ]]; then
   PPO_OPENING_EXTRA_ARGS+=(--opening-mc-adv)
 fi
 
+AMP_EXTRA_ARGS=()
+if [[ "${AMP_BF16}" == "1" ]]; then
+  AMP_EXTRA_ARGS+=(--amp-bf16)
+fi
+
 mkdir -p data checkpoints logs
 TS="$(date +%Y%m%d_%H%M%S)"
 STAGE="${1:-all}"
-LOG_FILE="${LOG_FILE:-logs/train_5m_v2feat_${STAGE}_${TS}.log}"
+LOG_FILE="${LOG_FILE:-logs/train_14m_v2feat_${STAGE}_${TS}.log}"
 
 preflight() {
   echo "========================================================================"
-  echo "Stronghold Protocol 5.08M Solo Training — Zero-Arch Feature Set v2 (${STAGE})"
+  echo "Stronghold Protocol 14.06M Solo Training — Feature Set v2 (${STAGE})"
   echo "  ROOT_DIR       : ${ROOT_DIR}"
   echo "  PYTHON_BIN     : ${PYTHON_BIN}"
   echo "  STRONGHOLD_NODE: ${STRONGHOLD_NODE:-<PATH>}"
   echo "  DEVICE         : ${DEVICE}"
-  echo "  MODEL          : d=${D_MODEL}, heads=${N_HEADS}, layers=${N_LAYERS}, ff=${DIM_FF}, bc_drop=${DROPOUT}"
+  echo "  MODEL          : d=${D_MODEL}, heads=${N_HEADS}, layers=${N_LAYERS}, ff=${DIM_FF}, bc_drop=${DROPOUT}, amp_bf16=${AMP_BF16}"
   echo "  ANTI-COLLAPSE  : unified 1-8 BC (ls=${BC_LABEL_SMOOTHING}), decoupled s_ent_c, gae_lambda_intra=${PPO_GAE_LAMBDA_INTRA}, opening_mc_adv=${PPO_OPENING_MC_ADV}, critic_lr=${PPO_CRITIC_LR_MULT}x(min=${PPO_CRITIC_LR_MIN}), lp_loss_mode=${PPO_LP_LOSS_MODE}, target_kl=${PPO_TARGET_KL}"
   echo "  LOG_FILE       : ${LOG_FILE}"
   echo "========================================================================"
@@ -280,6 +286,7 @@ run_bc() {
     --dropout "${DROPOUT}" \
     --seed "${BC_SEED}" \
     --device "${DEVICE}" \
+    ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --dataset-cache "${BC_DATASET_CACHE}" \
     --out "${BC_CKPT}" \
     --eval-episodes "${NORMAL_EVAL_EPISODES}" \
@@ -349,6 +356,7 @@ run_normal() {
     --hidden-clear-bonus "${NORMAL_HIDDEN_CLEAR_BONUS}" \
     --seed "${NORMAL_SEED}" \
     --device "${DEVICE}" \
+    ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --eval-episodes "${NORMAL_EVAL_EPISODES}" \
     --eval-every "${EVAL_EVERY}" \
     --save-every "${SAVE_EVERY}" \
@@ -419,6 +427,7 @@ run_hard() {
     --hidden-clear-bonus "${HARD_HIDDEN_CLEAR_BONUS}" \
     --seed "${HARD_SEED}" \
     --device "${DEVICE}" \
+    ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --eval-episodes "${HARD_EVAL_EPISODES}" \
     --eval-every "${EVAL_EVERY}" \
     --save-every "${SAVE_EVERY}" \
@@ -495,6 +504,7 @@ run_abyss() {
     --boss-weights "${ABYSS_BOSS_WEIGHTS}" \
     --seed "${ABYSS_SEED}" \
     --device "${DEVICE}" \
+    ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --eval-episodes "${ABYSS_EVAL_EPISODES}" \
     --eval-every "${EVAL_EVERY}" \
     --save-every "${SAVE_EVERY}" \
@@ -519,6 +529,7 @@ run_eval() {
     --eval-seed-start "${seed_start}" \
     --eval-temp "${EVAL_TEMP}" \
     "${EVAL_EXTRA_ARGS[@]}" \
+    ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --device "${DEVICE}"
 }
 

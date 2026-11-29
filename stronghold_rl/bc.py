@@ -37,7 +37,7 @@ from .codec import (
     EncodedFrame,
     encode_frame,
 )
-from .model import PolicyConfig, StrongholdPolicyNet, extract_step_masks
+from .model import PolicyConfig, StrongholdPolicyNet, amp_autocast, extract_step_masks, resolve_amp_dtype
 from .rollout import AsyncActorPool, prep_state_signature
 
 
@@ -386,6 +386,7 @@ def _eval_bc_split(
     batch_size: int,
     value_coef: float,
     device: torch.device | str,
+    amp_bf16: bool = False,
 ) -> dict[str, float]:
     model.eval()
     sum_loss = 0.0
@@ -404,7 +405,8 @@ def _eval_bc_split(
     for start in range(0, int(indices.shape[0]), batch_size):
         idx = indices[start : start + batch_size]
         batch = dataset.slice(idx, device=device)
-        out = model.evaluate_batch(batch)
+        with amp_autocast(device, amp_bf16):
+            out = model.evaluate_batch(batch)
         policy_loss = -out["log_prob"].mean()
         value_loss = nn.functional.mse_loss(out["value"], batch["returns"])
         loss = policy_loss + value_coef * value_loss
@@ -477,6 +479,7 @@ def train_bc(
     restore_best: bool = True,
     cosine_lr: bool = True,
     device: torch.device | str = "cpu",
+    amp_bf16: bool = False,
     seed: int = 0,
     verbose: bool = True,
 ) -> list[dict[str, float]]:
@@ -528,7 +531,8 @@ def train_bc(
         for start in range(0, train_n, batch_size):
             idx = perm[start : start + batch_size]
             batch = dataset.slice(idx, device=device)
-            out = model.evaluate_batch(batch, label_smoothing=label_smoothing)
+            with amp_autocast(device, amp_bf16):
+                out = model.evaluate_batch(batch, label_smoothing=label_smoothing)
 
             policy_loss = out["bc_loss"].mean()
             value_loss = nn.functional.mse_loss(out["value"], batch["returns"])
@@ -589,6 +593,7 @@ def train_bc(
                 batch_size=batch_size,
                 value_coef=value_coef,
                 device=device,
+                amp_bf16=amp_bf16,
             )
             metrics["val_nll"] = vm["policy_nll"]
             metrics["val_type_acc"] = vm["type_acc"]
@@ -637,6 +642,7 @@ def evaluate_policy_solo(
     use_async_pool: bool = True,
     min_batch: int = 0,
     batch_timeout_ms: float = 2.0,
+    amp_bf16: bool = False,
 ) -> dict[str, Any]:
     """Run live solo evaluation in parallel via AsyncActorPool (or RoomPool fallback) + batched GPU inference."""
     cat = catalog if catalog is not None else get_catalog()
@@ -661,6 +667,7 @@ def evaluate_policy_solo(
             min_batch=min_batch if min_batch > 0 else None,
             batch_timeout_ms=batch_timeout_ms,
             device=device,
+            amp_bf16=amp_bf16,
         )
     if use_async_pool and n_workers >= 2:
         with AsyncActorPool(
@@ -677,6 +684,7 @@ def evaluate_policy_solo(
                 break_cycles=break_cycles,
                 max_prep_steps_per_round=max_prep_steps_per_round,
                 device=device,
+                amp_bf16=amp_bf16,
             )
 
     wins = 0
@@ -777,7 +785,7 @@ def evaluate_policy_solo(
                     stoch_items.append((w, frame, enc, req_temp))
 
             if det_encs:
-                acts = model.act_batch(det_encs, deterministic=True, device=device)
+                acts = model.act_batch(det_encs, deterministic=True, device=device, amp_bf16=amp_bf16)
                 for w, frame, act in zip(det_workers, det_frames, acts):
                     if frame["phase"] == "PREP":
                         ep_prep_steps[w] += 1
@@ -800,6 +808,7 @@ def evaluate_policy_solo(
                         deterministic=False,
                         temperature=temp,
                         device=device,
+                        amp_bf16=amp_bf16,
                     )
                     for (w, frame, _), act in zip(group, acts):
                         if frame["phase"] == "PREP":
@@ -897,6 +906,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--dropout", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<idx>")
+    parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast (keeps logits/losses in fp32)")
     parser.add_argument("--out", type=str, default="checkpoints/bc_solo_t1.pt")
     parser.add_argument("--dataset-cache", type=str, default="", help="Optional .pt path to save/load dataset")
     parser.add_argument("--eval-episodes", type=int, default=8)
@@ -910,7 +920,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     modes = parse_solo_modes(args.modes)
     eval_modes = parse_solo_modes(args.eval_modes) if args.eval_modes else modes
     device = resolve_device(args.device)
-    print(f"Using device: {describe_device(device)} | modes={modes}", flush=True)
+    amp_active = resolve_amp_dtype(device, args.amp_bf16) is not None
+    amp_tag = (
+        " | amp=bf16"
+        if amp_active
+        else (f" | amp=fp32 (bf16 unavailable on {device})" if args.amp_bf16 else "")
+    )
+    print(f"Using device: {describe_device(device)} | modes={modes}{amp_tag}", flush=True)
     cat = get_catalog()
     eval_workers = args.eval_workers if args.eval_workers > 0 else args.workers
 
@@ -928,6 +944,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             break_cycles=not args.no_break_cycles,
             device=device,
             catalog=cat,
+            amp_bf16=args.amp_bf16,
         )
         print("Live solo evaluation:", json.dumps(ev, ensure_ascii=False), flush=True)
         return
@@ -991,6 +1008,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         val_ratio=args.val_ratio,
         restore_best=args.val_ratio > 0.0,
         device=device,
+        amp_bf16=args.amp_bf16,
     )
     print(f"BC training finished in {time.perf_counter() - t_train:.2f}s on {device}", flush=True)
     save_checkpoint(
@@ -999,6 +1017,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         extra={
             "bc_last": history[-1] if history else {},
             "device": device,
+            "amp_bf16": amp_active,
             "n_params": n_params,
             "modes": list(modes),
             "init_ckpt": args.init_ckpt,
@@ -1017,6 +1036,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             break_cycles=not args.no_break_cycles,
             device=device,
             catalog=cat,
+            amp_bf16=args.amp_bf16,
         )
         print("Live solo evaluation:", json.dumps(ev, ensure_ascii=False), flush=True)
 

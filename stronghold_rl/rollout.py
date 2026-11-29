@@ -823,6 +823,7 @@ class AsyncActorPool:
         min_batch: int | None = None,
         batch_timeout_ms: float | None = None,
         device: torch.device | str = "cpu",
+        amp_bf16: bool = False,
     ) -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
         """Collect `num_episodes` complete PPO episodes asynchronously with dynamic GPU batching."""
         if self._closed:
@@ -990,6 +991,7 @@ class AsyncActorPool:
                 deterministic=False,
                 temperature=float(sampling_temperature),
                 device=device,
+                amp_bf16=amp_bf16,
             )
             num_gpu_batches += 1
             total_gpu_items += len(obs_list)
@@ -1061,6 +1063,7 @@ class AsyncActorPool:
         min_batch: int | None = None,
         batch_timeout_ms: float | None = None,
         device: torch.device | str = "cpu",
+        amp_bf16: bool = False,
     ) -> dict[str, Any]:
         """Run asynchronous parallel solo evaluation with dynamic GPU batching."""
         if self._closed:
@@ -1216,6 +1219,7 @@ class AsyncActorPool:
                     deterministic=g_det,
                     temperature=g_temp,
                     device=device,
+                    amp_bf16=amp_bf16,
                 )
                 num_gpu_batches += 1
                 total_gpu_items += len(grp)

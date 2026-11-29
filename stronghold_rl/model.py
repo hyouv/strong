@@ -1,6 +1,7 @@
 """Transformer encoder (121 semantic tokens, isolated embeddings) + 4-step Autoregressive Pointer Head."""
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 import math
 from typing import Any, Sequence
@@ -114,18 +115,36 @@ def extract_step_masks(enc: EncodedFrame, a_type: int, a_src: int, a_tgt: int, a
     )
 
 
+def resolve_amp_dtype(device: torch.device | str, amp_bf16: bool) -> torch.dtype | None:
+    """Return `torch.bfloat16` when bf16 AMP is enabled on a bf16-capable CUDA device, else `None`."""
+    if not amp_bf16:
+        return None
+    dev = torch.device(device)
+    if dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return None
+
+
+def amp_autocast(device: torch.device | str, amp_bf16: bool) -> AbstractContextManager[Any]:
+    """Context manager enabling CUDA bfloat16 autocast when requested and supported, else no-op."""
+    dtype = resolve_amp_dtype(device, amp_bf16)
+    if dtype is None:
+        return nullcontext()
+    return torch.amp.autocast(device_type="cuda", dtype=dtype)
+
+
 def _masked_log_softmax_and_entropy(
     logits: torch.Tensor,
     mask: torch.Tensor,
     active: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Numerically safe masked log_softmax and entropy (zero NaNs even on all-False inactive rows)."""
+    """Numerically safe fp32 masked log_softmax and entropy (zero NaNs even on all-False inactive rows)."""
     safe_mask = mask.clone()
     if active is not None:
         inactive = ~active
         if inactive.any():
             safe_mask[inactive, 0] = True
-    masked = logits.masked_fill(~safe_mask, -1e9)
+    masked = logits.float().masked_fill(~safe_mask, -1e9)
     log_probs = F.log_softmax(masked, dim=-1)
     probs = log_probs.exp()
     ent = -(probs * log_probs.clamp(min=-1e4)).sum(dim=-1)
@@ -175,7 +194,8 @@ def _sample_batch_masked(
     Returned `log_prob` and `entropy` always come from the unscaled `T=1.0` distribution so PPO
     importance ratios remain exact; inactive rows return `log_prob=0.0`, `entropy=0.0`.
     """
-    log_probs, entropy = _masked_log_softmax_and_entropy(logits, mask, active=active)
+    logits_f = logits.float()
+    log_probs, entropy = _masked_log_softmax_and_entropy(logits_f, mask, active=active)
     safe_mask = mask.clone()
     if active is not None:
         inactive = ~active
@@ -183,12 +203,12 @@ def _sample_batch_masked(
             safe_mask[inactive, 0] = True
 
     if deterministic or temperature <= 0.0:
-        idx = logits.masked_fill(~safe_mask, -1e9).argmax(dim=-1)
+        idx = logits_f.masked_fill(~safe_mask, -1e9).argmax(dim=-1)
     elif abs(temperature - 1.0) < 1e-6:
         probs = log_probs.exp()
         idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
     else:
-        scaled = (logits / float(temperature)).masked_fill(~safe_mask, -1e9)
+        scaled = (logits_f / float(temperature)).masked_fill(~safe_mask, -1e9)
         sample_probs = F.softmax(scaled, dim=-1)
         idx = torch.multinomial(sample_probs, num_samples=1).squeeze(-1)
 
@@ -327,6 +347,7 @@ class StrongholdPolicyNet(nn.Module):
         deterministic: bool = False,
         temperature: float = 1.0,
         device: torch.device | str = "cpu",
+        amp_bf16: bool = False,
     ) -> dict[str, Any]:
         """Fully vectorized batched Transformer forward + 4-step autoregressive pointer decoding.
 
@@ -359,11 +380,12 @@ class StrongholdPolicyNet(nn.Module):
         valid_dev = valid_mask.to(device, non_blocking=True)
         ar = torch.arange(B, device=device)
 
-        h_all = self.encode_tokens(cat_dev, cont_dev, valid_dev)    # [B, N, D]
-        g_pol_all = h_all[:, POLICY_CLS_IDX]                        # [B, D]
-        g_val_all = h_all[:, VALUE_CLS_IDX]                         # [B, D]
-        values_all = self.value_head(g_val_all).squeeze(-1)         # [B]
-        type_logits_all = self.type_head(g_pol_all)                 # [B, NUM_ACTION_TYPES]
+        with amp_autocast(device, amp_bf16):
+            h_all = self.encode_tokens(cat_dev, cont_dev, valid_dev)    # [B, N, D]
+            g_pol_all = h_all[:, POLICY_CLS_IDX]                        # [B, D]
+            g_val_all = h_all[:, VALUE_CLS_IDX]                         # [B, D]
+            values_all = self.value_head(g_val_all).squeeze(-1).float() # [B]
+            type_logits_all = self.type_head(g_pol_all)                 # [B, NUM_ACTION_TYPES]
 
         # ---- Step 1: Action Type -------------------------------------------
         type_mask_cpu = torch.zeros((B, NUM_ACTION_TYPES), dtype=torch.bool)
@@ -413,13 +435,15 @@ class StrongholdPolicyNet(nn.Module):
         has_opt_cpu = torch.zeros(B, dtype=torch.bool)
 
         if any_src or any_band:
-            ctx1 = self.src_ctx_proj(torch.cat([g_pol_all, self.type_emb(a_type_dev)], dim=-1))
+            with amp_autocast(device, amp_bf16):
+                ctx1 = self.src_ctx_proj(torch.cat([g_pol_all, self.type_emb(a_type_dev)], dim=-1))
             src_choice_list: list[int] | None = None
             band_choice_list: list[int] | None = None
 
             if any_src:
-                src_keys_all = self.src_key_proj(h_all)
-                src_logits = torch.einsum("bd,bnd->bn", ctx1, src_keys_all) * self._scale
+                with amp_autocast(device, amp_bf16):
+                    src_keys_all = self.src_key_proj(h_all)
+                    src_logits = torch.einsum("bd,bnd->bn", ctx1, src_keys_all) * self._scale
                 src_idx, lp_src, ent_src = _sample_batch_masked(
                     src_logits,
                     src_mask_cpu.to(device, non_blocking=True),
@@ -432,7 +456,8 @@ class StrongholdPolicyNet(nn.Module):
                 src_choice_list = src_idx.cpu().tolist()
 
             if any_band:
-                band_logits = self.band_head(ctx1)
+                with amp_autocast(device, amp_bf16):
+                    band_logits = self.band_head(ctx1)
                 band_idx, lp_band, ent_band = _sample_batch_masked(
                     band_logits,
                     band_mask_cpu.to(device, non_blocking=True),
@@ -466,10 +491,11 @@ class StrongholdPolicyNet(nn.Module):
                     dtype=torch.long,
                     device=device,
                 )
-                src_h = h_all[ar, safe_src]
-                ctx2 = self.tgt_ctx_proj(torch.cat([ctx1, src_h], dim=-1))
-                tgt_keys_all = self.tgt_key_proj(h_all)
-                tgt_logits = torch.einsum("bd,bnd->bn", ctx2, tgt_keys_all) * self._scale
+                with amp_autocast(device, amp_bf16):
+                    src_h = h_all[ar, safe_src]
+                    ctx2 = self.tgt_ctx_proj(torch.cat([ctx1, src_h], dim=-1))
+                    tgt_keys_all = self.tgt_key_proj(h_all)
+                    tgt_logits = torch.einsum("bd,bnd->bn", ctx2, tgt_keys_all) * self._scale
                 tgt_idx, lp_tgt, ent_tgt = _sample_batch_masked(
                     tgt_logits,
                     tgt_mask_cpu.to(device, non_blocking=True),
@@ -511,10 +537,11 @@ class StrongholdPolicyNet(nn.Module):
                         dtype=torch.long,
                         device=device,
                     )
-                    tgt_h = h_all[ar, safe_tgt]
-                    ctx3 = self.opt_ctx_proj(torch.cat([ctx2, tgt_h], dim=-1))
-                    is_equip = (a_type_dev == TYPE_EQUIP).unsqueeze(-1)
-                    opt_logits = torch.where(is_equip, self.replace_head(ctx3), self.dir_head(ctx3))
+                    with amp_autocast(device, amp_bf16):
+                        tgt_h = h_all[ar, safe_tgt]
+                        ctx3 = self.opt_ctx_proj(torch.cat([ctx2, tgt_h], dim=-1))
+                        is_equip = (a_type_dev == TYPE_EQUIP).unsqueeze(-1)
+                        opt_logits = torch.where(is_equip, self.replace_head(ctx3), self.dir_head(ctx3))
                     opt_idx, lp_opt, ent_opt = _sample_batch_masked(
                         opt_logits,
                         opt_mask_cpu.to(device, non_blocking=True),
@@ -557,6 +584,7 @@ class StrongholdPolicyNet(nn.Module):
         deterministic: bool = False,
         temperature: float = 1.0,
         device: torch.device | str = "cpu",
+        amp_bf16: bool = False,
     ) -> list[dict[str, Any]]:
         """Batched Transformer forward pass + vectorized 4-step autoregressive decoding."""
         if not encs:
@@ -574,6 +602,7 @@ class StrongholdPolicyNet(nn.Module):
             deterministic=deterministic,
             temperature=temperature,
             device=device,
+            amp_bf16=amp_bf16,
         )
 
         results: list[dict[str, Any]] = []
@@ -614,9 +643,16 @@ class StrongholdPolicyNet(nn.Module):
         deterministic: bool = False,
         temperature: float = 1.0,
         device: torch.device | str = "cpu",
+        amp_bf16: bool = False,
     ) -> dict[str, Any]:
         """Autoregressively sample one legal composite action for a single EncodedFrame."""
-        return self.act_batch([enc], deterministic=deterministic, temperature=temperature, device=device)[0]
+        return self.act_batch(
+            [enc],
+            deterministic=deterministic,
+            temperature=temperature,
+            device=device,
+            amp_bf16=amp_bf16,
+        )[0]
 
     def band_log_probs(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """Evaluate only the opening BAND distribution, using the rollout's legal masks."""
@@ -658,7 +694,7 @@ class StrongholdPolicyNet(nn.Module):
         h = self.encode_tokens(cat_ids, cont_feats, valid_mask)  # [B, N, D]
         g_pol = h[:, POLICY_CLS_IDX]                             # [B, D]
         g_val = h[:, VALUE_CLS_IDX]                              # [B, D]
-        values = self.value_head(g_val).squeeze(-1)              # [B]
+        values = self.value_head(g_val).squeeze(-1).float()      # [B]
 
         # Step 1: Action Type
         type_logits = self.type_head(g_pol)
@@ -712,11 +748,11 @@ class StrongholdPolicyNet(nn.Module):
         else:
             bc_loss = -joint_lp
 
-        pred_type = type_logits.masked_fill(~type_mask, -1e9).argmax(dim=-1)
-        pred_src = src_logits.masked_fill(~src_mask, -1e9).argmax(dim=-1)
-        pred_band = band_logits.masked_fill(~band_mask, -1e9).argmax(dim=-1)
-        pred_tgt = tgt_logits.masked_fill(~tgt_mask, -1e9).argmax(dim=-1)
-        pred_opt = opt_logits.masked_fill(~opt_mask, -1e9).argmax(dim=-1)
+        pred_type = type_logits.float().masked_fill(~type_mask, -1e9).argmax(dim=-1)
+        pred_src = src_logits.float().masked_fill(~src_mask, -1e9).argmax(dim=-1)
+        pred_band = band_logits.float().masked_fill(~band_mask, -1e9).argmax(dim=-1)
+        pred_tgt = tgt_logits.float().masked_fill(~tgt_mask, -1e9).argmax(dim=-1)
+        pred_opt = opt_logits.float().masked_fill(~opt_mask, -1e9).argmax(dim=-1)
 
         return {
             "log_prob": joint_lp,
