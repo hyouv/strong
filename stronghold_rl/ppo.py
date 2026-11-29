@@ -32,9 +32,23 @@ from .bc import (
     save_checkpoint,
 )
 from .catalog import GameCatalog, get_catalog
-from .codec import TYPE_BAND, TYPE_BOND_GROUP, encode_frame
+from .codec import TYPE_BAND, TYPE_BAND_SKIP, TYPE_BOND_GROUP, encode_frame
 from .model import PolicyConfig, StepMasks, StrongholdPolicyNet
-from .rollout import STRATEGIC_ACTION_TYPES, AsyncActorPool, mask_opening_diversity, prep_state_signature
+from .rollout import (
+    LP_LOSS_MODES,
+    STRATEGIC_ACTION_TYPES,
+    AsyncActorPool,
+    mask_opening_diversity,
+    prep_state_signature,
+)
+
+OPENING_ACTION_TYPES: frozenset[int] = frozenset(
+    {
+        TYPE_BOND_GROUP,
+        TYPE_BAND,
+        TYPE_BAND_SKIP,
+    }
+)
 
 
 @dataclass
@@ -44,6 +58,7 @@ class PPOConfig:
     gamma_round: float = 0.97
     gae_lambda: float = 0.95
     gae_lambda_intra: float | None = None  # if set (e.g. 1.0), apply gae_lambda only at round boundaries so long PREP phases don't decay credit
+    opening_mc_adv: bool = False      # use exact round-discounted MC return/advantage on Round-0 opening steps with separate normalization
     clip_eps: float = 0.2
     vf_coef: float = 0.5
     ent_coef: float = 0.01
@@ -56,7 +71,9 @@ class PPOConfig:
     kl_coef: float = 0.05             # anchor penalty to frozen BC reference policy (0 disables)
     target_kl: float = 0.05           # early-stop remaining PPO epochs when approx_kl exceeds this (0 disables)
     lr: float = 3e-5                  # gentle actor+backbone LR for 4-step autoregressive fine-tuning
-    critic_lr: float = 2e-4           # faster LR during critic-only warm-up
+    critic_lr: float = 2e-4           # faster LR during critic-only warm-up (also upper cap for joint critic LR)
+    critic_lr_mult: float = 1.0       # decoupled Critic (value_head) LR multiplier relative to lr in joint PPO updates
+    critic_lr_min: float = 0.0        # decoupled Critic (value_head) LR floor during cosine LR decay
     critic_warmup_updates: int = 3    # calibrate value_head before updating actor from BC
     grad_clip: float = 0.5
     ppo_epochs: int = 2
@@ -69,6 +86,7 @@ class PPOConfig:
     repeat_state_penalty: float = 0.0   # extra penalty each time a PREP action returns to a previously visited state
     round_survive_bonus: float = 0.06
     lp_loss_penalty: float = -0.025
+    lp_loss_mode: str = "absolute"      # "absolute" (raw LP lost) or "fraction" (LP lost / initial band LP)
     victory_reward: float = 1.0
     defeat_reward: float = -1.0
     hidden_clear_bonus: float = 0.0   # extra reward when clearing Hidden Core (round 15)
@@ -107,6 +125,55 @@ def _schedule_linear(start: float, end: float, progress: float) -> float:
 def _schedule_cosine(start: float, end: float, progress: float) -> float:
     p = max(0.0, min(1.0, float(progress)))
     return float(end) + 0.5 * (float(start) - float(end)) * (1.0 + math.cos(math.pi * p))
+
+
+def compute_critic_ppo_lr(
+    actor_lr: float,
+    *,
+    critic_lr_mult: float = 1.0,
+    critic_lr_min: float = 0.0,
+    critic_lr_cap: float = 0.0,
+) -> float:
+    """Compute decoupled Critic (value_head) LR for joint PPO updates."""
+    scaled = float(actor_lr) * float(critic_lr_mult)
+    if critic_lr_cap > 0.0:
+        scaled = min(scaled, max(float(critic_lr_cap), float(actor_lr)))
+    target = max(scaled, float(critic_lr_min))
+    return max(float(actor_lr), target) if critic_lr_mult >= 1.0 else target
+
+
+def build_ppo_optimizer(
+    model: StrongholdPolicyNet,
+    *,
+    lr: float,
+    critic_lr: float,
+    weight_decay: float = 1e-4,
+) -> torch.optim.AdamW:
+    """Build AdamW with disjoint `actor` (backbone + policy heads) and `critic` (`value_head`) groups."""
+    critic_params = list(model.value_head.parameters())
+    critic_ids = {id(p) for p in critic_params}
+    actor_params = [p for p in model.parameters() if id(p) not in critic_ids]
+    if not critic_params or not actor_params:
+        raise RuntimeError("Model must expose non-empty actor and critic (value_head) parameter sets")
+    param_groups = [
+        {"name": "actor", "params": actor_params, "lr": float(lr)},
+        {"name": "critic", "params": critic_params, "lr": float(critic_lr)},
+    ]
+    return torch.optim.AdamW(param_groups, lr=float(lr), weight_decay=float(weight_decay))
+
+
+def set_ppo_optimizer_lrs(
+    optimizer: torch.optim.Optimizer,
+    *,
+    actor_lr: float,
+    critic_lr: float,
+) -> None:
+    """Update per-group learning rates on a PPO optimizer."""
+    for pg in optimizer.param_groups:
+        if pg.get("name") == "critic":
+            pg["lr"] = float(critic_lr)
+        else:
+            pg["lr"] = float(actor_lr)
 
 
 def build_curriculum_episode_modes(
@@ -265,11 +332,14 @@ def _finalize_ppo_batch(
 
     for ep in all_episodes:
         gae = 0.0
+        mc_ret = 0.0
         ep_adv = [0.0] * len(ep)
         ep_ret = [0.0] * len(ep)
         for i in range(len(ep) - 1, -1, -1):
             tr = ep[i]
             done = bool(tr["done"])
+            val = float(tr["value"])
+            rew = float(tr["reward"])
             next_val = 0.0 if (i == len(ep) - 1 or done) else float(ep[i + 1]["value"])
             non_term = 0.0 if done else 1.0
             is_round_end = bool(tr.get("round_end"))
@@ -281,24 +351,52 @@ def _finalize_ppo_batch(
                 step_lambda = cfg.gae_lambda if is_round_end else cfg.gae_lambda_intra
             else:
                 step_lambda = cfg.gae_lambda
-            delta = float(tr["reward"]) + step_gamma * next_val * non_term - float(tr["value"])
+            delta = rew + step_gamma * next_val * non_term - val
             gae = delta + step_gamma * step_lambda * non_term * gae
-            ep_adv[i] = gae
-            ep_ret[i] = gae + float(tr["value"])
+            mc_ret = rew + step_gamma * non_term * mc_ret
+            if cfg.opening_mc_adv and int(tr["a_type"]) in OPENING_ACTION_TYPES:
+                ep_adv[i] = mc_ret - val
+                ep_ret[i] = mc_ret
+            else:
+                ep_adv[i] = gae
+                ep_ret[i] = gae + val
         flat.extend(ep)
         adv_list.extend(ep_adv)
         ret_list.extend(ep_ret)
 
+    a_type_tensor = torch.tensor([t["a_type"] for t in flat], dtype=torch.long)
     advantages = torch.tensor(adv_list, dtype=torch.float32)
     if advantages.numel() > 1:
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        if cfg.opening_mc_adv:
+            open_mask = (
+                (a_type_tensor == TYPE_BOND_GROUP)
+                | (a_type_tensor == TYPE_BAND)
+                | (a_type_tensor == TYPE_BAND_SKIP)
+            )
+            n_open = int(open_mask.sum().item())
+            n_other = int((~open_mask).sum().item())
+            if n_open >= 2 and n_other >= 2:
+                norm_adv = advantages.clone()
+                for mask in (open_mask, ~open_mask):
+                    grp = advantages[mask]
+                    std = grp.std()
+                    if float(std.item()) > 1e-6:
+                        norm_adv[mask] = (grp - grp.mean()) / (std + 1e-8)
+                    else:
+                        norm_adv[mask] = grp - grp.mean()
+                advantages = norm_adv
+            else:
+                advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+        else:
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
     old_log_prob = torch.tensor([t["old_log_prob"] for t in flat], dtype=torch.float32)
+    values = torch.tensor([float(t["value"]) for t in flat], dtype=torch.float32)
     batch: dict[str, torch.Tensor] = {
         "cat_ids": torch.stack([t["cat_ids"] for t in flat]),
         "cont_feats": torch.stack([t["cont_feats"] for t in flat]),
         "valid_mask": torch.stack([t["valid_mask"] for t in flat]),
-        "a_type": torch.tensor([t["a_type"] for t in flat], dtype=torch.long),
+        "a_type": a_type_tensor,
         "a_src": torch.tensor([t["a_src"] for t in flat], dtype=torch.long),
         "a_tgt": torch.tensor([t["a_tgt"] for t in flat], dtype=torch.long),
         "a_opt": torch.tensor([t["a_opt"] for t in flat], dtype=torch.long),
@@ -313,6 +411,7 @@ def _finalize_ppo_batch(
         "has_opt": torch.tensor([t["has_opt"] for t in flat], dtype=torch.bool),
         "is_strategic": torch.tensor([bool(t.get("is_strategic", False)) for t in flat], dtype=torch.bool),
         "old_log_prob": old_log_prob,
+        "values": values,
         "advantages": advantages,
         "returns": torch.tensor(ret_list, dtype=torch.float32),
     }
@@ -351,6 +450,8 @@ def collect_ppo_rollouts(
 ) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
     """Run parallel solo rollouts via AsyncActorPool (or sync RoomPool fallback) + batched GPU inference."""
     cfg = ppo_cfg if ppo_cfg is not None else PPOConfig()
+    if cfg.lp_loss_mode not in LP_LOSS_MODES:
+        raise ValueError(f"lp_loss_mode must be one of {LP_LOSS_MODES}, got {cfg.lp_loss_mode!r}")
     cat = catalog if catalog is not None else get_catalog()
     model.eval()
     if ref_model is not None:
@@ -386,6 +487,7 @@ def collect_ppo_rollouts(
                 step_penalty=cfg.step_penalty,
                 round_survive_bonus=cfg.round_survive_bonus,
                 lp_loss_penalty=cfg.lp_loss_penalty,
+                lp_loss_mode=cfg.lp_loss_mode,
                 victory_reward=cfg.victory_reward,
                 defeat_reward=cfg.defeat_reward,
                 hidden_clear_bonus=cfg.hidden_clear_bonus,
@@ -433,6 +535,7 @@ def collect_ppo_rollouts(
         ep_buf: dict[int, list[_Transition]] = {}
         ep_prev_round: dict[int, int] = {}
         ep_prev_lp: dict[int, int] = {}
+        ep_initial_lp: dict[int, int] = {}
         ep_prep_steps: dict[int, int] = {}
         ep_seen_sigs: dict[int, dict[tuple[Any, ...], int]] = {}
         ep_timeout_penalized: dict[int, bool] = {}
@@ -471,6 +574,7 @@ def collect_ppo_rollouts(
             ep_buf[w] = []
             ep_prev_round[w] = -1
             ep_prev_lp[w] = -1
+            ep_initial_lp[w] = 0
             ep_prep_steps[w] = 0
             ep_seen_sigs[w] = {}
             ep_timeout_penalized[w] = False
@@ -487,11 +591,18 @@ def collect_ppo_rollouts(
             for w, frame in active_frames.items():
                 rnd = int(frame["pub"].get("round") or 0)
                 lp = int(frame["own"].get("lp") or 0)
+                if ep_initial_lp[w] <= 0 and lp > 0:
+                    ep_initial_lp[w] = lp
 
                 if ep_buf[w] and ep_prev_round[w] >= 0 and rnd > ep_prev_round[w]:
                     r_delta = rnd - ep_prev_round[w]
-                    lp_lost = max(0, ep_prev_lp[w] - lp)
-                    ep_buf[w][-1].reward += cfg.round_survive_bonus * r_delta + cfg.lp_loss_penalty * lp_lost
+                    raw_lp_lost = max(0, ep_prev_lp[w] - lp)
+                    lp_term = (
+                        float(raw_lp_lost) / float(ep_initial_lp[w])
+                        if (cfg.lp_loss_mode == "fraction" and ep_initial_lp[w] > 0)
+                        else float(raw_lp_lost)
+                    )
+                    ep_buf[w][-1].reward += cfg.round_survive_bonus * r_delta + cfg.lp_loss_penalty * lp_term
                     ep_buf[w][-1].round_end = True
                     ep_prep_steps[w] = 0
                     ep_seen_sigs[w].clear()
@@ -611,6 +722,7 @@ def collect_ppo_rollouts(
                     ep_buf[w] = []
                     ep_prev_round[w] = -1
                     ep_prev_lp[w] = -1
+                    ep_initial_lp[w] = 0
                     ep_prep_steps[w] = 0
                     ep_seen_sigs[w].clear()
                     ep_timeout_penalized[w] = False
@@ -708,6 +820,14 @@ def ppo_update(
     n = int(rollout["a_type"].shape[0])
     if not math.isfinite(c.band_diversity_coef) or c.band_diversity_coef < 0:
         raise ValueError("band_diversity_coef must be finite and nonnegative")
+    explained_var = 0.0
+    if "values" in rollout and n > 1:
+        y_true = rollout["returns"].detach().float()
+        y_pred = rollout["values"].detach().float()
+        var_y = float(torch.var(y_true, unbiased=False).item())
+        if var_y > 1e-8:
+            var_err = float(torch.var(y_true - y_pred, unbiased=False).item())
+            explained_var = 1.0 - var_err / var_y
     band_rows = (rollout["a_type"] == TYPE_BAND) & rollout["has_band"]
     opening_batch = None
     if c.band_diversity_coef > 0 and not critic_only and bool(band_rows.any()):
@@ -861,6 +981,7 @@ def ppo_update(
     return {
         "policy_loss": sum_ploss / denom,
         "value_loss": sum_vloss / denom,
+        "explained_var": explained_var,
         "entropy": sum_ent / denom,
         "explore_entropy": sum_explore_ent / denom,
         "strategic_entropy": sum_strat_ent / max(1, n_strat_batches),
@@ -894,7 +1015,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--sync-rollout", action="store_true", help="Disable AsyncActorPool and use legacy RoomPool")
     parser.add_argument("--lr", type=float, default=3e-5, help="Initial actor + backbone LR")
     parser.add_argument("--lr-end", type=float, default=-1.0, help="Optional final LR for cosine decay (<0 disables)")
-    parser.add_argument("--critic-lr", type=float, default=2e-4, help="Critic warm-up LR")
+    parser.add_argument("--critic-lr", type=float, default=2e-4, help="Critic warm-up LR (also upper cap for joint critic LR)")
+    parser.add_argument("--critic-lr-mult", type=float, default=1.0, help="Critic (value_head) LR multiplier relative to --lr during joint PPO")
+    parser.add_argument("--critic-lr-min", type=float, default=0.0, help="Minimum Critic (value_head) LR floor during joint PPO cosine decay")
+    parser.add_argument("--vf-coef", type=float, default=0.5, help="Value function loss coefficient")
     parser.add_argument("--critic-warmup", type=int, default=3, help="Initial updates training value_head only")
     parser.add_argument("--ppo-epochs", type=int, default=2)
     parser.add_argument("--ent-coef", type=float, default=0.01, help="Initial entropy bonus coefficient")
@@ -923,11 +1047,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--gamma-round", type=float, default=0.97, help="Cross-round discount factor at combat boundaries")
     parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda (applied at round boundaries when round discounting is active)")
     parser.add_argument("--gae-lambda-intra", type=float, default=-1.0, help="Override intra-round GAE lambda (<0 defaults to 1.0 with --round-discount)")
+    parser.add_argument("--opening-mc-adv", action="store_true", help="Use exact round-discounted MC return/advantage on Round-0 opening actions with separate normalization")
     parser.add_argument("--step-penalty", type=float, default=-0.0005, help="Per-PREP-step penalty")
     parser.add_argument("--prep-timeout-penalty", type=float, default=0.0, help="Extra penalty once per round on PREP step cap timeout")
     parser.add_argument("--repeat-state-penalty", type=float, default=0.0, help="Extra penalty when a PREP action returns to a visited state")
     parser.add_argument("--round-survive-bonus", type=float, default=0.06)
     parser.add_argument("--lp-loss-penalty", type=float, default=-0.025)
+    parser.add_argument("--lp-loss-mode", type=str, default="absolute", choices=LP_LOSS_MODES, help="LP-loss penalty unit: absolute (raw HP) or fraction (HP lost / initial band HP)")
     parser.add_argument("--victory-reward", type=float, default=1.0)
     parser.add_argument("--defeat-reward", type=float, default=-1.0)
     parser.add_argument("--hidden-clear-bonus", type=float, default=0.0, help="Extra terminal reward for clearing round-15 Hidden Core")
@@ -948,6 +1074,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--band-diversity-coef must be finite and nonnegative")
     if not math.isfinite(args.band_diversity_coef_end) or (args.band_diversity_coef_end < 0 and args.band_diversity_coef_end != -1):
         parser.error("--band-diversity-coef-end must be -1 or finite and nonnegative")
+    if not math.isfinite(args.vf_coef) or args.vf_coef < 0.0:
+        parser.error("--vf-coef must be finite and nonnegative")
+    if not math.isfinite(args.critic_lr_mult) or args.critic_lr_mult <= 0.0:
+        parser.error("--critic-lr-mult must be finite and positive")
+    if not math.isfinite(args.critic_lr_min) or args.critic_lr_min < 0.0:
+        parser.error("--critic-lr-min must be finite and nonnegative")
 
     modes = parse_solo_modes(args.modes)
     eval_modes = parse_solo_modes(args.eval_modes) if args.eval_modes else modes
@@ -963,7 +1095,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         + (f" | boss_weights={boss_weights}" if boss_weights else "")
         + (f" | ban_bands={ban_bands}@{args.ban_band_prob:.2f}" if (ban_bands and args.ban_band_prob > 0.0) else "")
         + (f" | tier1_ban_bands={tier1_ban_bands} (train only)" if tier1_ban_bands else "")
-        + (f" | ban_bonds={ban_bond_groups}@{args.ban_bond_group_prob:.2f}" if (ban_bond_groups and args.ban_bond_group_prob > 0.0) else ""),
+        + (f" | ban_bonds={ban_bond_groups}@{args.ban_bond_group_prob:.2f}" if (ban_bond_groups and args.ban_bond_group_prob > 0.0) else "")
+        + (f" | lp_loss={args.lp_loss_penalty}({args.lp_loss_mode})" if args.lp_loss_mode != "absolute" else "")
+        + (" | opening_mc_adv=on" if args.opening_mc_adv else "")
+        + (
+            f" | critic_lr_mult={args.critic_lr_mult:g} critic_lr_min={args.critic_lr_min:.1e}"
+            if (args.critic_lr_mult != 1.0 or args.critic_lr_min > 0.0)
+            else ""
+        ),
         flush=True,
     )
 
@@ -1004,8 +1143,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         gamma_round=args.gamma_round,
         gae_lambda=args.gae_lambda,
         gae_lambda_intra=gae_lambda_intra,
+        opening_mc_adv=args.opening_mc_adv,
+        vf_coef=args.vf_coef,
         lr=args.lr,
         critic_lr=args.critic_lr,
+        critic_lr_mult=args.critic_lr_mult,
+        critic_lr_min=args.critic_lr_min,
         critic_warmup_updates=warmup,
         ppo_epochs=args.ppo_epochs,
         ent_coef=args.ent_coef,
@@ -1023,6 +1166,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         repeat_state_penalty=args.repeat_state_penalty,
         round_survive_bonus=args.round_survive_bonus,
         lp_loss_penalty=args.lp_loss_penalty,
+        lp_loss_mode=args.lp_loss_mode,
         victory_reward=args.victory_reward,
         defeat_reward=args.defeat_reward,
         hidden_clear_bonus=args.hidden_clear_bonus,
@@ -1033,8 +1177,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         ban_bond_groups=ban_bond_groups,
         ban_bond_group_prob=args.ban_bond_group_prob,
     )
+    init_critic_ppo_lr = compute_critic_ppo_lr(
+        ppo_cfg.lr,
+        critic_lr_mult=ppo_cfg.critic_lr_mult,
+        critic_lr_min=ppo_cfg.critic_lr_min,
+        critic_lr_cap=ppo_cfg.critic_lr,
+    )
     critic_opt = torch.optim.AdamW(model.value_head.parameters(), lr=ppo_cfg.critic_lr, weight_decay=1e-4)
-    full_opt = torch.optim.AdamW(model.parameters(), lr=ppo_cfg.lr, weight_decay=1e-4)
+    full_opt = build_ppo_optimizer(model, lr=ppo_cfg.lr, critic_lr=init_critic_ppo_lr, weight_decay=1e-4)
 
     eval_seeds = [args.eval_seed_start + i for i in range(args.eval_episodes)]
     best_score = (-1.0, -1.0, -1.0)  # (win_rate, hidden_clear_rate, avg_rounds_passed)
@@ -1094,6 +1244,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if is_warmup:
                 cur_mix = args.mix_ratio_start
                 cur_lr = args.lr
+                cur_critic_lr = args.critic_lr
                 cur_ent = args.ent_coef
                 cur_strat_ent = args.strategic_ent_coef
                 cur_band_diversity = args.band_diversity_coef
@@ -1104,6 +1255,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 mix_prog = min(1.0, rl_step / max(1, mix_anneal_span))
                 cur_mix = _schedule_linear(args.mix_ratio_start, args.mix_ratio_end, mix_prog)
                 cur_lr = _schedule_cosine(args.lr, args.lr_end, prog) if args.lr_end >= 0.0 else args.lr
+                cur_critic_lr = compute_critic_ppo_lr(
+                    cur_lr,
+                    critic_lr_mult=ppo_cfg.critic_lr_mult,
+                    critic_lr_min=ppo_cfg.critic_lr_min,
+                    critic_lr_cap=ppo_cfg.critic_lr,
+                )
                 cur_ent = _schedule_linear(args.ent_coef, args.ent_coef_end, prog) if args.ent_coef_end >= 0.0 else args.ent_coef
                 cur_strat_ent = (
                     _schedule_linear(args.strategic_ent_coef, args.strategic_ent_coef_end, prog)
@@ -1119,8 +1276,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     cur_kl = _schedule_linear(args.kl_coef, args.kl_coef_end, kl_prog) if args.kl_coef_end >= 0.0 else args.kl_coef
                 else:
                     cur_kl = 0.0
-                for pg in full_opt.param_groups:
-                    pg["lr"] = cur_lr
+                set_ppo_optimizer_lrs(full_opt, actor_lr=cur_lr, critic_lr=cur_critic_lr)
                 ppo_cfg.ent_coef = cur_ent
                 ppo_cfg.strategic_ent_coef = cur_strat_ent
                 ppo_cfg.band_diversity_coef = cur_band_diversity
@@ -1182,8 +1338,19 @@ def main(argv: Sequence[str] | None = None) -> None:
             rep_info = f" rep_st={r_stats['repeat_states']}" if r_stats.get("repeat_states", 0) > 0 else ""
             err_info = f" sim_err={r_stats['sim_errors']}" if r_stats.get("sim_errors", 0) > 0 else ""
             sched_info = ""
-            if mix_modes or args.ent_coef_end >= 0.0 or args.kl_coef_end >= 0.0 or args.lr_end >= 0.0:
-                sched_info = f" [lr={cur_lr:.1e} ent_c={cur_ent:.4f} kl_c={cur_kl:.4f}" + (f" mix={cur_mix:.2f}]" if mix_modes else "]")
+            if (
+                mix_modes
+                or args.ent_coef_end >= 0.0
+                or args.kl_coef_end >= 0.0
+                or args.lr_end >= 0.0
+                or args.critic_lr_mult != 1.0
+                or args.critic_lr_min > 0.0
+            ):
+                c_lr_str = f" c_lr={cur_critic_lr:.1e}" if abs(cur_critic_lr - cur_lr) > 1e-12 else ""
+                sched_info = (
+                    f" [lr={cur_lr:.1e}{c_lr_str} ent_c={cur_ent:.4f} kl_c={cur_kl:.4f}"
+                    + (f" mix={cur_mix:.2f}]" if mix_modes else "]")
+                )
             strat_info = (
                 f" s_ent={u_stats['strategic_entropy']:.2f} o_ent={u_stats['opening_entropy']:.2f}"
                 if u_stats.get("strategic_entropy", 0.0) > 0.0
@@ -1194,7 +1361,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 f"win={r_stats['win_rate']*100:.1f}%{hid_info} rounds={r_stats['avg_rounds_passed']:.2f} "
                 f"steps={r_stats['transitions']} forced_rdy={r_stats['forced_readies']}{rep_info}{bs_info}{err_info} "
                 f"({r_stats['elapsed_sec']:.1f}s) | "
-                f"ploss={u_stats['policy_loss']:.4f} vloss={u_stats['value_loss']:.4f} "
+                f"ploss={u_stats['policy_loss']:.4f} vloss={u_stats['value_loss']:.4f} ev={u_stats['explained_var']:.2f} "
                 f"ent={u_stats['entropy']:.3f} e_ent={u_stats['explore_entropy']:.2f}{strat_info} akl={u_stats['approx_kl']:.4f} "
                 f"kl_bc={u_stats['kl_to_bc']:.4f} clip={u_stats['clip_frac']*100:.1f}%{sched_info}{stop_flag}",
                 flush=True,

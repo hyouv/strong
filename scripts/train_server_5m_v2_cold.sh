@@ -93,12 +93,17 @@ export PPO_BATCH_TIMEOUT_MS="${PPO_BATCH_TIMEOUT_MS:-2.0}"
 export PPO_MINIBATCH_SIZE="${PPO_MINIBATCH_SIZE:-1024}"
 export PPO_EPOCHS="${PPO_EPOCHS:-2}"
 export PPO_CRITIC_LR="${PPO_CRITIC_LR:-2e-4}"
+export PPO_CRITIC_LR_MULT="${PPO_CRITIC_LR_MULT:-4.0}"
+export PPO_CRITIC_LR_MIN="${PPO_CRITIC_LR_MIN:-3e-5}"
+export PPO_VF_COEF="${PPO_VF_COEF:-0.5}"
 export PPO_TARGET_KL="${PPO_TARGET_KL:-0.04}"
 export PPO_BAND_DIVERSITY_COEF="${PPO_BAND_DIVERSITY_COEF:-0.0}"
 export PPO_BAND_DIVERSITY_COEF_END="${PPO_BAND_DIVERSITY_COEF_END:--1}"
 export PPO_TIER1_BAN_BANDS="${PPO_TIER1_BAN_BANDS-band_weakness}"
 export PPO_GAMMA_ROUND="${PPO_GAMMA_ROUND:-0.97}"
-export PPO_GAE_LAMBDA_INTRA="${PPO_GAE_LAMBDA_INTRA:-0.99}"
+export PPO_GAE_LAMBDA_INTRA="${PPO_GAE_LAMBDA_INTRA:-0.95}"
+export PPO_OPENING_MC_ADV="${PPO_OPENING_MC_ADV:-1}"
+export PPO_LP_LOSS_MODE="${PPO_LP_LOSS_MODE:-fraction}"
 export PPO_STEP_PENALTY="${PPO_STEP_PENALTY:--0.0005}"
 export PPO_PREP_TIMEOUT_PENALTY="${PPO_PREP_TIMEOUT_PENALTY:--0.25}"
 export PPO_REPEAT_STATE_PENALTY="${PPO_REPEAT_STATE_PENALTY:--0.015}"
@@ -122,7 +127,9 @@ easy_command=(
   # A random reference is not a learned anchor; train the whole model immediately.
   --critic-warmup 0 --kl-coef 0.0 --kl-coef-end 0.0
   --lr "${EASY_LR:-1e-4}" --lr-end "${EASY_LR_END:-2.5e-5}"
-  --critic-lr "${PPO_CRITIC_LR}" --target-kl "${PPO_TARGET_KL}"
+  --critic-lr "${PPO_CRITIC_LR}" --critic-lr-mult "${PPO_CRITIC_LR_MULT}"
+  --critic-lr-min "${PPO_CRITIC_LR_MIN}" --vf-coef "${PPO_VF_COEF}"
+  --target-kl "${PPO_TARGET_KL}"
   --band-diversity-coef "${PPO_BAND_DIVERSITY_COEF}"
   --band-diversity-coef-end "${PPO_BAND_DIVERSITY_COEF_END}"
   --tier1-ban-bands "${PPO_TIER1_BAN_BANDS}"
@@ -136,6 +143,7 @@ easy_command=(
   --step-penalty "${PPO_STEP_PENALTY}" --prep-timeout-penalty "${PPO_PREP_TIMEOUT_PENALTY}"
   --repeat-state-penalty "${PPO_REPEAT_STATE_PENALTY}"
   --round-survive-bonus "${EASY_ROUND_SURVIVE_BONUS:-0.04}"
+  --lp-loss-penalty "${EASY_LP_LOSS_PENALTY:--0.15}" --lp-loss-mode "${PPO_LP_LOSS_MODE}"
   --hidden-clear-bonus "${EASY_HIDDEN_CLEAR_BONUS:-0.5}"
   --victory-reward 1.5 --defeat-reward -1.5
   --seed "${EASY_SEED:-110000}" --device "${DEVICE}"
@@ -143,6 +151,7 @@ easy_command=(
   --eval-seed-start "${EASY_EVAL_SEED_START:-9000}" --eval-temp "${EVAL_TEMP}"
   --save-every "${SAVE_EVERY}" --out "${EASY_CKPT}" --best-out "${EASY_BEST_CKPT}"
 )
+if [[ "${PPO_OPENING_MC_ADV}" == 1 ]]; then easy_command+=(--opening-mc-adv); fi
 if [[ "${EVAL_BREAK_CYCLES}" == 0 ]]; then easy_command+=(--no-break-cycles); fi
 
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

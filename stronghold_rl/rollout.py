@@ -63,6 +63,8 @@ STRATEGIC_ACTION_TYPES: frozenset[int] = frozenset(
     }
 )
 
+LP_LOSS_MODES: tuple[str, ...] = ("absolute", "fraction")
+
 
 def _align64(n: int) -> int:
     return ((n + 63) // 64) * 64
@@ -320,6 +322,7 @@ def _actor_worker_main(
         ep_prep_steps = 0
         ep_prev_round = -1
         ep_prev_lp = -1
+        ep_initial_lp = 0
         ep_seen_sigs: dict[tuple[Any, ...], int] = {}
         ep_cycle_actions: dict[tuple[Any, ...], set[tuple[int, int, int, int]]] = {}
         cur_prep_sig: tuple[Any, ...] | None = None
@@ -334,6 +337,7 @@ def _actor_worker_main(
         break_cycles = False
         cycle_break_mode = "stochastic"
         track_repeat_states = False
+        lp_loss_mode = "absolute"
         timeout_penalized_round = False
         ep_ban_band_idxs: frozenset[int] = frozenset()
         ep_ban_bond_ids: frozenset[str] = frozenset()
@@ -342,12 +346,12 @@ def _actor_worker_main(
         base_temp = 1.0
 
         def _advance_frame(frame: dict[str, Any]) -> None:
-            nonlocal client, ep_steps, ep_prep_steps, ep_prev_round, ep_prev_lp
+            nonlocal client, ep_steps, ep_prep_steps, ep_prev_round, ep_prev_lp, ep_initial_lp
             nonlocal cur_dec, cur_decision_id, cur_phase, has_transition, timeout_penalized_round
             nonlocal cur_prep_sig
 
             pending_r_delta = 0
-            pending_lp_lost = 0
+            pending_lp_lost: float = 0.0
             forced_delta = 0
             timeout_delta = 0
             repeat_delta = 0
@@ -380,10 +384,16 @@ def _actor_worker_main(
 
                 rnd = int(frame["pub"].get("round") or 0)
                 lp = int(frame["own"].get("lp") or 0)
+                if ep_initial_lp <= 0 and lp > 0:
+                    ep_initial_lp = lp
 
                 if has_transition and ep_prev_round >= 0 and rnd > ep_prev_round:
                     pending_r_delta += rnd - ep_prev_round
-                    pending_lp_lost += max(0, ep_prev_lp - lp)
+                    raw_lp_lost = max(0, ep_prev_lp - lp)
+                    if lp_loss_mode == "fraction" and ep_initial_lp > 0:
+                        pending_lp_lost += float(raw_lp_lost) / float(ep_initial_lp)
+                    else:
+                        pending_lp_lost += float(raw_lp_lost)
                     ep_prep_steps = 0
                     ep_seen_sigs.clear()
                     ep_cycle_actions.clear()
@@ -509,6 +519,9 @@ def _actor_worker_main(
                 break_cycles = bool(cfg["break_cycles"])
                 cycle_break_mode = str(cfg.get("cycle_break_mode", "stochastic"))
                 track_repeat_states = bool(cfg.get("track_repeat_states", False))
+                lp_loss_mode = str(cfg.get("lp_loss_mode", "absolute"))
+                if lp_loss_mode not in LP_LOSS_MODES:
+                    raise ValueError(f"Unsupported lp_loss_mode: {lp_loss_mode!r}")
                 base_det = bool(cfg["deterministic"])
                 base_temp = float(cfg["temperature"])
                 # Evaluation resets omit this config, clearing all training-only bans.
@@ -533,6 +546,7 @@ def _actor_worker_main(
                 ep_prep_steps = 0
                 ep_prev_round = -1
                 ep_prev_lp = -1
+                ep_initial_lp = 0
                 ep_seen_sigs.clear()
                 ep_cycle_actions.clear()
                 cur_prep_sig = None
@@ -603,7 +617,7 @@ class _PendingObs:
     deterministic: bool
     temperature: float
     r_delta: int
-    lp_lost: int
+    lp_lost: float
     forced_delta: int
     timeout_delta: int
     repeat_delta: int
@@ -792,6 +806,7 @@ class AsyncActorPool:
         lp_loss_penalty: float,
         victory_reward: float,
         defeat_reward: float,
+        lp_loss_mode: str = "absolute",
         hidden_clear_bonus: float = 0.0,
         boss_dmg_defeat_bonus: float = 0.0,
         prep_timeout_penalty: float = 0.0,
@@ -812,6 +827,8 @@ class AsyncActorPool:
         """Collect `num_episodes` complete PPO episodes asynchronously with dynamic GPU batching."""
         if self._closed:
             raise RuntimeError("AsyncActorPool is closed")
+        if lp_loss_mode not in LP_LOSS_MODES:
+            raise ValueError(f"lp_loss_mode must be one of {LP_LOSS_MODES}, got {lp_loss_mode!r}")
         model.eval()
         t0 = time.perf_counter()
         eff_min_batch = self.default_min_batch if (min_batch is None or min_batch <= 0) else int(min_batch)
@@ -822,6 +839,7 @@ class AsyncActorPool:
             "max_total_steps": 0,
             "break_cycles": False,
             "track_repeat_states": True,
+            "lp_loss_mode": lp_loss_mode,
             "deterministic": False,
             "temperature": float(sampling_temperature),
             "ban_band_idxs": tuple(int(i) for i in ban_band_idxs),

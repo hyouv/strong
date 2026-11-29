@@ -15,11 +15,13 @@
 #   2. Decoupled --strategic-ent-coef protects opening BAND_DRAFT / INFO_CHECK / SP_DRAFT / CHOICE entropy
 #      from 300:1 PREP-step dilution (watch `o_ent` in logs; healthy range ~0.6-2.5 during training).
 #   3. Sub-step PREP entropy weights (src=0.5, tgt=0.15, opt=0.15) prevent 36x4 MOVE entropy hacking.
-#   4. Intra-round GAE alignment (--round-discount --gamma-round 0.97 --gae-lambda-intra 0.99) gives Round-0
-#      band/bond decisions real end-of-match credit instead of noisy early Critic estimates.
-#   5. 5-update critic warmup + tighter --target-kl 0.04 + gentle LR (2.5e-5 -> 3e-6) prevent single-batch
-#      opening spikes; KL anchor anneals cleanly to 0.0 so late-stage RL is never capped by earlier stages.
-#   6. Execution hygiene (--prep-timeout-penalty -0.25 --repeat-state-penalty -0.015) from Stage 2 onward.
+#   4. Low-variance intra-round GAE (--round-discount --gamma-round 0.97 --gae-lambda-intra 0.95) paired with
+#      exact round-discounted opening MC credit (--opening-mc-adv) so PREP Critic targets stay clean while
+#      Round-0 band/bond choices see unattenuated full-episode outcomes.
+#   5. Decoupled Critic LR (--critic-lr-mult 4.0 --critic-lr-min 3e-5) prevents value_head under-training
+#      during late-stage Actor cosine decay; 5-update critic warmup + --target-kl 0.04 prevent opening spikes.
+#   6. Initial-LP-normalized loss penalty (--lp-loss-mode fraction, scheduled -0.15 -> -0.05 -> 0.0) removes
+#      low-HP band reward bias; execution hygiene (--prep-timeout-penalty -0.25 --repeat-state-penalty -0.015).
 #
 # Usage:
 #   ./scripts/train_server_5m_v2.sh all                 # Full pipeline: bc -> normal -> hard -> abyss (~12.5h)
@@ -81,12 +83,17 @@ PPO_BATCH_TIMEOUT_MS="${PPO_BATCH_TIMEOUT_MS:-2.0}"
 PPO_MINIBATCH_SIZE="${PPO_MINIBATCH_SIZE:-1024}"
 PPO_EPOCHS="${PPO_EPOCHS:-2}"
 PPO_CRITIC_LR="${PPO_CRITIC_LR:-2e-4}"
+PPO_CRITIC_LR_MULT="${PPO_CRITIC_LR_MULT:-4.0}"
+PPO_CRITIC_LR_MIN="${PPO_CRITIC_LR_MIN:-3e-5}"
+PPO_VF_COEF="${PPO_VF_COEF:-0.5}"
 PPO_TARGET_KL="${PPO_TARGET_KL:-0.04}"
 PPO_BAND_DIVERSITY_COEF="${PPO_BAND_DIVERSITY_COEF:-0.0}"
 PPO_BAND_DIVERSITY_COEF_END="${PPO_BAND_DIVERSITY_COEF_END:--1}"
 PPO_TIER1_BAN_BANDS="${PPO_TIER1_BAN_BANDS-band_weakness}"
 PPO_GAMMA_ROUND="${PPO_GAMMA_ROUND:-0.97}"
-PPO_GAE_LAMBDA_INTRA="${PPO_GAE_LAMBDA_INTRA:-0.99}"
+PPO_GAE_LAMBDA_INTRA="${PPO_GAE_LAMBDA_INTRA:-0.95}"
+PPO_OPENING_MC_ADV="${PPO_OPENING_MC_ADV:-1}"
+PPO_LP_LOSS_MODE="${PPO_LP_LOSS_MODE:-fraction}"
 
 PPO_STEP_PENALTY="${PPO_STEP_PENALTY:--0.0005}"
 PPO_PREP_TIMEOUT_PENALTY="${PPO_PREP_TIMEOUT_PENALTY:--0.25}"
@@ -132,6 +139,7 @@ NORMAL_MIX_RATIO_START="${NORMAL_MIX_RATIO_START:-0.35}"
 NORMAL_MIX_RATIO_END="${NORMAL_MIX_RATIO_END:-0.08}"
 NORMAL_MIX_ANNEAL_UPDATES="${NORMAL_MIX_ANNEAL_UPDATES:-60}"
 NORMAL_ROUND_SURVIVE_BONUS="${NORMAL_ROUND_SURVIVE_BONUS:-0.04}"
+NORMAL_LP_LOSS_PENALTY="${NORMAL_LP_LOSS_PENALTY:--0.15}"
 NORMAL_HIDDEN_CLEAR_BONUS="${NORMAL_HIDDEN_CLEAR_BONUS:-0.5}"
 NORMAL_SEED="${NORMAL_SEED:-210000}"
 NORMAL_EVAL_EPISODES="${NORMAL_EVAL_EPISODES:-64}"
@@ -156,6 +164,7 @@ HARD_MIX_RATIO_START="${HARD_MIX_RATIO_START:-0.25}"
 HARD_MIX_RATIO_END="${HARD_MIX_RATIO_END:-0.08}"
 HARD_MIX_ANNEAL_UPDATES="${HARD_MIX_ANNEAL_UPDATES:-60}"
 HARD_ROUND_SURVIVE_BONUS="${HARD_ROUND_SURVIVE_BONUS:-0.04}"
+HARD_LP_LOSS_PENALTY="${HARD_LP_LOSS_PENALTY:--0.05}"
 HARD_HIDDEN_CLEAR_BONUS="${HARD_HIDDEN_CLEAR_BONUS:-0.5}"
 HARD_SEED="${HARD_SEED:-410000}"
 HARD_EVAL_EPISODES="${HARD_EVAL_EPISODES:-72}"
@@ -180,6 +189,7 @@ ABYSS_MIX_RATIO_START="${ABYSS_MIX_RATIO_START:-0.30}"
 ABYSS_MIX_RATIO_END="${ABYSS_MIX_RATIO_END:-0.12}"
 ABYSS_MIX_ANNEAL_UPDATES="${ABYSS_MIX_ANNEAL_UPDATES:-120}"
 ABYSS_ROUND_SURVIVE_BONUS="${ABYSS_ROUND_SURVIVE_BONUS:-0.05}"
+ABYSS_LP_LOSS_PENALTY="${ABYSS_LP_LOSS_PENALTY:-0.0}"
 ABYSS_HIDDEN_CLEAR_BONUS="${ABYSS_HIDDEN_CLEAR_BONUS:-0.25}"
 ABYSS_BOSS_DMG_DEFEAT_BONUS="${ABYSS_BOSS_DMG_DEFEAT_BONUS:-0.5}"
 # Optional targeted overrides (left empty by default for pure general curriculum)
@@ -205,6 +215,11 @@ if [[ "${EVAL_BREAK_CYCLES}" == "0" ]]; then
   EVAL_EXTRA_ARGS+=(--no-break-cycles)
 fi
 
+PPO_OPENING_EXTRA_ARGS=()
+if [[ "${PPO_OPENING_MC_ADV}" == "1" ]]; then
+  PPO_OPENING_EXTRA_ARGS+=(--opening-mc-adv)
+fi
+
 mkdir -p data checkpoints logs
 TS="$(date +%Y%m%d_%H%M%S)"
 STAGE="${1:-all}"
@@ -218,7 +233,7 @@ preflight() {
   echo "  STRONGHOLD_NODE: ${STRONGHOLD_NODE:-<PATH>}"
   echo "  DEVICE         : ${DEVICE}"
   echo "  MODEL          : d=${D_MODEL}, heads=${N_HEADS}, layers=${N_LAYERS}, ff=${DIM_FF}, bc_drop=${DROPOUT}"
-  echo "  ANTI-COLLAPSE  : unified 1-8 BC (ls=${BC_LABEL_SMOOTHING}), decoupled s_ent_c, gae_lambda_intra=${PPO_GAE_LAMBDA_INTRA}, target_kl=${PPO_TARGET_KL}"
+  echo "  ANTI-COLLAPSE  : unified 1-8 BC (ls=${BC_LABEL_SMOOTHING}), decoupled s_ent_c, gae_lambda_intra=${PPO_GAE_LAMBDA_INTRA}, opening_mc_adv=${PPO_OPENING_MC_ADV}, critic_lr=${PPO_CRITIC_LR_MULT}x(min=${PPO_CRITIC_LR_MIN}), lp_loss_mode=${PPO_LP_LOSS_MODE}, target_kl=${PPO_TARGET_KL}"
   echo "  LOG_FILE       : ${LOG_FILE}"
   echo "========================================================================"
   "${PYTHON_BIN}" -c "
@@ -300,6 +315,9 @@ run_normal() {
     --lr "${NORMAL_LR}" \
     --lr-end "${NORMAL_LR_END}" \
     --critic-lr "${PPO_CRITIC_LR}" \
+    --critic-lr-mult "${PPO_CRITIC_LR_MULT}" \
+    --critic-lr-min "${PPO_CRITIC_LR_MIN}" \
+    --vf-coef "${PPO_VF_COEF}" \
     --ppo-epochs "${PPO_EPOCHS}" \
     --ent-coef "${NORMAL_ENT_COEF}" \
     --ent-coef-end "${NORMAL_ENT_COEF_END}" \
@@ -319,10 +337,13 @@ run_normal() {
     --round-discount \
     --gamma-round "${PPO_GAMMA_ROUND}" \
     --gae-lambda-intra "${PPO_GAE_LAMBDA_INTRA}" \
+    ${PPO_OPENING_EXTRA_ARGS[@]+"${PPO_OPENING_EXTRA_ARGS[@]}"} \
     --step-penalty "${PPO_STEP_PENALTY}" \
     --prep-timeout-penalty "${PPO_PREP_TIMEOUT_PENALTY}" \
     --repeat-state-penalty "${PPO_REPEAT_STATE_PENALTY}" \
     --round-survive-bonus "${NORMAL_ROUND_SURVIVE_BONUS}" \
+    --lp-loss-penalty "${NORMAL_LP_LOSS_PENALTY}" \
+    --lp-loss-mode "${PPO_LP_LOSS_MODE}" \
     --victory-reward 1.5 \
     --defeat-reward -1.5 \
     --hidden-clear-bonus "${NORMAL_HIDDEN_CLEAR_BONUS}" \
@@ -364,6 +385,9 @@ run_hard() {
     --lr "${HARD_LR}" \
     --lr-end "${HARD_LR_END}" \
     --critic-lr "${PPO_CRITIC_LR}" \
+    --critic-lr-mult "${PPO_CRITIC_LR_MULT}" \
+    --critic-lr-min "${PPO_CRITIC_LR_MIN}" \
+    --vf-coef "${PPO_VF_COEF}" \
     --ppo-epochs "${PPO_EPOCHS}" \
     --ent-coef "${HARD_ENT_COEF}" \
     --ent-coef-end "${HARD_ENT_COEF_END}" \
@@ -383,10 +407,13 @@ run_hard() {
     --round-discount \
     --gamma-round "${PPO_GAMMA_ROUND}" \
     --gae-lambda-intra "${PPO_GAE_LAMBDA_INTRA}" \
+    ${PPO_OPENING_EXTRA_ARGS[@]+"${PPO_OPENING_EXTRA_ARGS[@]}"} \
     --step-penalty "${PPO_STEP_PENALTY}" \
     --prep-timeout-penalty "${PPO_PREP_TIMEOUT_PENALTY}" \
     --repeat-state-penalty "${PPO_REPEAT_STATE_PENALTY}" \
     --round-survive-bonus "${HARD_ROUND_SURVIVE_BONUS}" \
+    --lp-loss-penalty "${HARD_LP_LOSS_PENALTY}" \
+    --lp-loss-mode "${PPO_LP_LOSS_MODE}" \
     --victory-reward 1.5 \
     --defeat-reward -1.5 \
     --hidden-clear-bonus "${HARD_HIDDEN_CLEAR_BONUS}" \
@@ -428,6 +455,9 @@ run_abyss() {
     --lr "${ABYSS_LR}" \
     --lr-end "${ABYSS_LR_END}" \
     --critic-lr "${PPO_CRITIC_LR}" \
+    --critic-lr-mult "${PPO_CRITIC_LR_MULT}" \
+    --critic-lr-min "${PPO_CRITIC_LR_MIN}" \
+    --vf-coef "${PPO_VF_COEF}" \
     --ppo-epochs "${PPO_EPOCHS}" \
     --ent-coef "${ABYSS_ENT_COEF}" \
     --ent-coef-end "${ABYSS_ENT_COEF_END}" \
@@ -451,10 +481,13 @@ run_abyss() {
     --round-discount \
     --gamma-round "${PPO_GAMMA_ROUND}" \
     --gae-lambda-intra "${PPO_GAE_LAMBDA_INTRA}" \
+    ${PPO_OPENING_EXTRA_ARGS[@]+"${PPO_OPENING_EXTRA_ARGS[@]}"} \
     --step-penalty "${PPO_STEP_PENALTY}" \
     --prep-timeout-penalty "${PPO_PREP_TIMEOUT_PENALTY}" \
     --repeat-state-penalty "${PPO_REPEAT_STATE_PENALTY}" \
     --round-survive-bonus "${ABYSS_ROUND_SURVIVE_BONUS}" \
+    --lp-loss-penalty "${ABYSS_LP_LOSS_PENALTY}" \
+    --lp-loss-mode "${PPO_LP_LOSS_MODE}" \
     --victory-reward 1.5 \
     --defeat-reward -1.5 \
     --hidden-clear-bonus "${ABYSS_HIDDEN_CLEAR_BONUS}" \
