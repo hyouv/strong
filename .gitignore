@@ -23,3 +23,5 @@ __pycache__/
 *.tmp
 .DS_Store
 Thumbs.db
+scripts/play_l14.mjs
+scripts/replay_l14.mjs

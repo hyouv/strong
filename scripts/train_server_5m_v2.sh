@@ -36,6 +36,9 @@
 #
 # All hyperparameters can be overridden via environment variables, e.g.:
 #   DEVICE=cuda:1 ./scripts/train_server_5m_v2.sh all
+# Cold runs can override their pending continuation without restarting the easy stage:
+#   checkpoints/v2feat_cold_${RUN_ID}_continuation.env
+# This optional shell config is read at process startup, before resolving defaults.
 
 set -euo pipefail
 
@@ -44,6 +47,15 @@ ulimit -n 65535 2>/dev/null || ulimit -n "$(ulimit -Hn 2>/dev/null || echo 1024)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "${ROOT_DIR}"
+
+CONTINUATION_CONFIG=""
+if [[ -n "${RUN_ID:-}" ]]; then
+  run_config="${ROOT_DIR}/checkpoints/v2feat_cold_${RUN_ID}_continuation.env"
+  if [[ -f "${run_config}" ]]; then
+    source "${run_config}"
+    CONTINUATION_CONFIG="${run_config}"
+  fi
+fi
 
 if [[ -x "${ROOT_DIR}/.venv/bin/python" ]]; then
   PYTHON_BIN="${PYTHON_BIN:-${ROOT_DIR}/.venv/bin/python}"
@@ -238,6 +250,10 @@ preflight() {
   echo "  PYTHON_BIN     : ${PYTHON_BIN}"
   echo "  STRONGHOLD_NODE: ${STRONGHOLD_NODE:-<PATH>}"
   echo "  DEVICE         : ${DEVICE}"
+  echo "  EVAL           : temperature=${EVAL_TEMP}, break_cycles=${EVAL_BREAK_CYCLES}"
+  if [[ -n "${CONTINUATION_CONFIG}" ]]; then
+    echo "  CONTINUATION   : ${CONTINUATION_CONFIG}"
+  fi
   echo "  MODEL          : d=${D_MODEL}, heads=${N_HEADS}, layers=${N_LAYERS}, ff=${DIM_FF}, bc_drop=${DROPOUT}, amp_bf16=${AMP_BF16}"
   echo "  ANTI-COLLAPSE  : unified 1-8 BC (ls=${BC_LABEL_SMOOTHING}), decoupled s_ent_c, gae_lambda_intra=${PPO_GAE_LAMBDA_INTRA}, opening_mc_adv=${PPO_OPENING_MC_ADV}, critic_lr=${PPO_CRITIC_LR_MULT}x(min=${PPO_CRITIC_LR_MIN}), lp_loss_mode=${PPO_LP_LOSS_MODE}, target_kl=${PPO_TARGET_KL}"
   echo "  LOG_FILE       : ${LOG_FILE}"
