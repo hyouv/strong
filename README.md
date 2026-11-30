@@ -1,52 +1,46 @@
-# Stronghold Protocol Simulator (`act3autochess@V3_1`)
+# Stronghold
 
-Headless game simulator for **明日方舟：卫戍协议（规程·序列Ⅰ `act3autochess@V3_1`）**, migrated and refactored from `stronghold-training`.
+明日方舟「卫戍协议」无界面模拟器与 BC / PPO 训练工具，规则版本为 `act3autochess@V3_1`。当前 v2 模型默认约 14M 参数、121 个观测 token，支持 CUDA BF16。
 
-## Directory Structure
+## 环境
 
-```text
-.
-├── config/
-│   └── regulation.json          # Pinned ruleset metadata (act3autochess@V3_1)
-├── simulator/
-│   ├── engine/                  # Vendored Stronghold-Protocol JS core (~12.5 MB)
-│   └── js/                      # Refactored headless JS worker & RL interface
-│       ├── context.mjs          # Pure-JS rules/data loader (no git subprocesses)
-│       ├── strategy_actions.mjs # Strategy/command action enumeration & C2S validation
-│       ├── candidates.mjs       # Optimized legal action enumeration (exact order preserved)
-│       ├── examples.mjs         # Optimized bot demonstration generator
-│       ├── session.mjs          # Encapsulated RoomSession class
-│       └── worker.mjs           # NDJSON stdio worker CLI
-├── stronghold_sim/              # Pure-Python simulator client & parallel pool (no PyTorch dependency)
-│   ├── protocol.py
-│   ├── runtime.py               # Project-local Node.js discovery & CPU affinity helpers
-│   └── worker.py                # RoomClient & RoomPool
-└── tests/
-    ├── test_js_simulator.mjs    # Node unit tests
-    ├── test_python_client.py    # Python client & pool tests
-    └── test_parity.py           # Strict differential parity tests vs original simulator
+需要 Python 3.10+、Node.js 22+；训练脚本需要 CUDA 和对应版本的 PyTorch。以下命令均在仓库根目录执行：
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[dev]' numpy
+# 按本机 CUDA 环境安装 PyTorch；orjson 为可选加速依赖。
 ```
 
-## Key Refactorings (Zero Behavior Change)
+Node.js 可放在 PATH 或 `.tools/node/`，也可通过 `STRONGHOLD_NODE` 指定。
 
-1. **Minimal self-contained engine (`simulator/engine/`)**: Extracted only the runtime simulation core (`server/data.js`, `server/match/`, `server/sim/`, `server/ai/`, `shared/`, `types/`, and `data/versions/act3autochess-v3_1/`), reducing footprint from ~85 MB (2,230 files + nested `.git`) to ~12.5 MB (544 files) with zero npm dependencies and unmodified game rules.
-2. **Removed `git` subprocess calls on worker startup (`simulator/js/context.mjs`)**: Validates version and upstream revision directly from JSON metadata instead of spawning `git rev-parse` and `git status` per worker process.
-3. **Encapsulated session state (`simulator/js/session.mjs`)**: Replaced module-level globals in `worker.mjs` with a reusable `RoomSession` class, and skipped per-candidate `JSON.stringify` filtering when no actions have been rejected (`rejected.size === 0`).
-4. **Hot-path optimizations in `candidates.mjs` & `examples.mjs`**: Hoisted repeated `parseKey`, board UID set, chess piece filtering, and shop slot checks out of inner loops; replaced `structuredClone` + `JSON.stringify` in `examples.mjs` with direct pre-action JSON serialization and fast action-type pre-filtering.
-5. **Decoupled Python package (`stronghold_sim/`)**: Separated worker lifecycle (`RoomClient` / `RoomPool`) from PyTorch and RL training code, added automatic Node.js discovery (`.tools/node`, `STRONGHOLD_NODE`, or `PATH`), context manager support, optional CPU affinity/logging, and stderr diagnostics on worker failures.
+## 训练与评测
 
-## Local Development
+```sh
+# BC 初始化，再依次训练 normal → hard → abyss
+DEVICE=cuda:0 bash scripts/train_v2.sh all
 
-All dependencies are confined inside the repository:
-- Python virtual environment: `.venv/`
-- Portable Node.js v22 runtime: `.tools/node/`
+# 纯 PPO 冷启动：easy → normal → hard → abyss
+RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_v2_cold.sh all
 
-Run tests:
-
-```powershell
-.\.tools\node\node.exe --test tests/test_js_simulator.mjs tests/test_headless.mjs
-.\.venv\Scripts\python.exe -m pytest -v
+# 评测指定权重的单人 L15–20 胜率
+DEVICE=cuda:0 bash scripts/train_v2.sh eval_abyss checkpoints/model.pt
 ```
 
-Simulator profiling, fixed-action replay benchmarks, and the headless optimizations are
-documented in [docs/SIMULATOR_PERFORMANCE.md](docs/SIMULATOR_PERFORMANCE.md).
+可单独指定阶段；参数通过环境变量覆盖，详见脚本开头说明。冷启动续训使用相同 `RUN_ID`；`all` / `easy` 会从随机权重开始。默认评测 T=0、关闭循环打断，训练与评测胜率应分别比较。旧 `train_server_5m_v2*.sh` 命令保留为兼容入口。
+
+[发布权重](https://github.com/hyouv/strong/releases)的适用代码版本与配置见对应 Release。权重放入 `checkpoints/`，日志位于 `logs/`，均不纳入 Git。
+
+## 开发
+
+- `simulator/`：JS 战斗引擎与无界面接口。
+- `stronghold_sim/`：Python 模拟器客户端；`stronghold_rl/`：特征、模型、BC 与 PPO。
+- `scripts/`：训练、评测与性能工具；`tests/`：回归测试。
+
+```sh
+node --test tests/*.mjs
+python -m pytest -q
+```
+
+规则与本地修正见[校准说明](CALIBRATION_README.zh-CN.md)，性能测试见[性能文档](docs/SIMULATOR_PERFORMANCE.md)。

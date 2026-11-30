@@ -96,7 +96,7 @@ def test_cold_launcher_default_and_explicit_empty_override(override) -> None:
     if override is not None:
         env["PPO_TIER1_BAN_BANDS"] = override
     result = subprocess.run(
-        ["bash", str(root / "scripts/train_server_5m_v2_cold.sh"), "easy"],
+        ["bash", str(root / "scripts/train_v2_cold.sh"), "easy"],
         env=env, text=True, capture_output=True, check=True,
     )
     command = next(line for line in result.stdout.splitlines() if "--tier1-ban-bands" in line)

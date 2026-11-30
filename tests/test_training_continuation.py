@@ -10,7 +10,7 @@ import pytest
 
 @pytest.mark.parametrize("config_run", [None, "cold04", "other_run"])
 def test_pending_cold_continuation_applies_only_matching_run_config(tmp_path, config_run):
-    launcher = Path(__file__).resolve().parents[1] / "scripts/train_server_5m_v2.sh"
+    launcher = Path(__file__).resolve().parents[1] / "scripts/train_v2.sh"
     checkpoints = tmp_path / "checkpoints"
     checkpoints.mkdir()
     prefix = "checkpoints/v2feat_cold_cold04"

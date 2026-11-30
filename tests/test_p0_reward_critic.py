@@ -373,7 +373,7 @@ def test_ppo_update_explained_variance_edge_cases() -> None:
 
 @pytest.mark.parametrize("opening_mc", ["1", "0"])
 def test_p0_launcher_flags_in_cold_and_v2_scripts(tmp_path: Path, opening_mc: str) -> None:
-    """Both train_server_5m_v2_cold.sh and train_server_5m_v2.sh emit P0 defaults and handle toggling cleanly."""
+    """Both train_v2_cold.sh and train_v2.sh emit P0 defaults and handle toggling cleanly."""
     root = Path(__file__).resolve().parents[1]
 
     # 1. Cold launcher DRY_RUN
@@ -381,7 +381,7 @@ def test_p0_launcher_flags_in_cold_and_v2_scripts(tmp_path: Path, opening_mc: st
     for k in ("PPO_GAE_LAMBDA_INTRA", "PPO_CRITIC_LR_MULT", "PPO_CRITIC_LR_MIN", "PPO_VF_COEF", "PPO_LP_LOSS_MODE", "EASY_LP_LOSS_PENALTY"):
         env_cold.pop(k, None)
     res = subprocess.run(
-        ["bash", str(root / "scripts/train_server_5m_v2_cold.sh"), "easy"],
+        ["bash", str(root / "scripts/train_v2_cold.sh"), "easy"],
         env=env_cold, text=True, capture_output=True, check=True,
     )
     cmd_line = next(line for line in res.stdout.splitlines() if "stronghold_rl.ppo" in line)
@@ -427,7 +427,7 @@ def test_p0_launcher_flags_in_cold_and_v2_scripts(tmp_path: Path, opening_mc: st
     ):
         env_v2.pop(k, None)
     subprocess.run(
-        ["bash", str(root / "scripts/train_server_5m_v2.sh"), "ppo"],
+        ["bash", str(root / "scripts/train_v2.sh"), "ppo"],
         env=env_v2, text=True, capture_output=True, check=True,
     )
     calls = [json.loads(line) for line in capture.read_text().splitlines()]

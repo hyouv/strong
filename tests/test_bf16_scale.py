@@ -211,7 +211,7 @@ def test_launcher_scripts_emit_d384_l8_and_bf16_flags(tmp_path: Path, amp_flag: 
     for k in ("D_MODEL", "N_HEADS", "N_LAYERS", "DIM_FF"):
         env_cold.pop(k, None)
     res_cold = subprocess.run(
-        ["bash", str(root / "scripts/train_server_5m_v2_cold.sh"), "easy"],
+        ["bash", str(root / "scripts/train_v2_cold.sh"), "easy"],
         env=env_cold, text=True, capture_output=True, check=True,
     )
     assert "d=384, heads=8, layers=8, ff=1024" in res_cold.stdout
@@ -247,7 +247,7 @@ def test_launcher_scripts_emit_d384_l8_and_bf16_flags(tmp_path: Path, amp_flag: 
     for k in ("D_MODEL", "N_HEADS", "N_LAYERS", "DIM_FF", "BC_LR", "BC_CKPT", "NORMAL_CKPT", "HARD_CKPT", "ABYSS_CKPT"):
         env_v2.pop(k, None)
     subprocess.run(
-        ["bash", str(root / "scripts/train_server_5m_v2.sh"), "all"],
+        ["bash", str(root / "scripts/train_v2.sh"), "all"],
         env=env_v2, text=True, capture_output=True, check=True,
     )
     calls = [json.loads(line) for line in capture.read_text().splitlines()]
