@@ -633,6 +633,7 @@ def evaluate_policy_solo(
     modes: Sequence[str] = SOLO_TIER1_MODES,
     seeds: Sequence[int] = (9000, 9001, 9002, 9003),
     num_workers: int = 8,
+    episode_boss_ids: Sequence[str | None] | None = None,
     deterministic: bool = True,
     temperature: float = 0.0,
     break_cycles: bool = True,
@@ -661,6 +662,7 @@ def evaluate_policy_solo(
             model,
             modes=modes,
             seeds=seeds,
+            episode_boss_ids=episode_boss_ids,
             deterministic=deterministic,
             temperature=temperature,
             break_cycles=break_cycles,
@@ -680,6 +682,7 @@ def evaluate_policy_solo(
                 model,
                 modes=modes,
                 seeds=seeds,
+                episode_boss_ids=episode_boss_ids,
                 deterministic=deterministic,
                 temperature=temperature,
                 break_cycles=break_cycles,
@@ -703,12 +706,17 @@ def evaluate_policy_solo(
         ep_seen_sigs: dict[int, dict[tuple[Any, ...], int]] = {}
 
         def _spawn_cmd(idx: int) -> dict[str, Any]:
-            return {
+            cmd: dict[str, Any] = {
                 "op": "reset",
                 "seed": int(seeds[idx]),
                 "modeId": modes[idx % len(modes)],
                 "policy_version": 0,
             }
+            if episode_boss_ids is not None:
+                bid = episode_boss_ids[idx]
+                if bid:
+                    cmd["bossId"] = bid
+            return cmd
 
         init_cmds = {}
         for w in range(n_workers):

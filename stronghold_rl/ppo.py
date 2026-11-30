@@ -236,8 +236,8 @@ def parse_boss_weights(spec: str) -> dict[str, float]:
         bid, w_str = tok.split(":", 1)
         bid = bid.strip()
         w = float(w_str.strip())
-        if not bid or not math.isfinite(w) or w <= 0.0:
-            raise ValueError(f"Invalid --boss-weights entry {tok!r} (multiplier must be > 0)")
+        if not bid or not math.isfinite(w) or w < 0.0:
+            raise ValueError(f"Invalid --boss-weights entry {tok!r} (multiplier must be >= 0)")
         out[bid] = w
     return out
 
@@ -277,6 +277,8 @@ def build_curriculum_episode_bosses(
             continue
         bids = [bid for bid, _ in pairs]
         weights = [base_w * float(boss_weight_multipliers.get(bid, 1.0)) for bid, base_w in pairs]
+        if sum(weights) <= 0.0:
+            raise ValueError(f"All boss weights are zero for mode {m!r} under {boss_weight_multipliers}")
         out.append(rng.choices(bids, weights=weights, k=1)[0])
     return out
 
@@ -1067,7 +1069,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--defeat-reward", type=float, default=-1.0)
     parser.add_argument("--hidden-clear-bonus", type=float, default=0.0, help="Extra terminal reward for clearing round-15 Hidden Core")
     parser.add_argument("--boss-dmg-defeat-bonus", type=float, default=0.0, help="Shaped defeat credit: +bonus * R14 boss HP damage ratio")
-    parser.add_argument("--boss-weights", type=str, default="", help="Prioritized target-mode boss multipliers, e.g. 'boss_17:3,boss_4:2,boss_12:2'")
+    parser.add_argument("--boss-weights", type=str, default="", help="Prioritized target-mode boss multipliers, e.g. 'boss_17:0' or 'boss_4:2,boss_12:2'")
+    parser.add_argument("--eval-boss-weights", type=str, default="", help="Optional eval-mode boss multipliers (e.g. 'boss_17:0' to exclude boss_17 from eval)")
     parser.add_argument("--seed", type=int, default=20000)
     parser.add_argument("--device", type=str, default="auto", help="auto, cpu, cuda, or cuda:<idx>")
     parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast for rollouts, ref eval, and PPO updates (keeps logits/losses in fp32)")
@@ -1095,6 +1098,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     eval_modes = parse_solo_modes(args.eval_modes) if args.eval_modes else modes
     mix_modes = parse_solo_modes(args.mix_modes) if args.mix_modes else ()
     boss_weights = parse_boss_weights(args.boss_weights)
+    eval_boss_weights = parse_boss_weights(args.eval_boss_weights)
     ban_bands = parse_id_list(args.ban_bands)
     tier1_ban_bands = parse_id_list(args.tier1_ban_bands)
     ban_bond_groups = parse_id_list(args.ban_bond_groups)
@@ -1104,6 +1108,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"Using device: {describe_device(device)} | modes={modes}"
         + (f" | mix={mix_modes} ({args.mix_ratio_start:.2f}->{args.mix_ratio_end:.2f})" if mix_modes else "")
         + (f" | boss_weights={boss_weights}" if boss_weights else "")
+        + (f" | eval_boss_weights={eval_boss_weights}" if eval_boss_weights else "")
         + (f" | ban_bands={ban_bands}@{args.ban_band_prob:.2f}" if (ban_bands and args.ban_band_prob > 0.0) else "")
         + (f" | tier1_ban_bands={tier1_ban_bands} (train only)" if tier1_ban_bands else "")
         + (f" | ban_bonds={ban_bond_groups}@{args.ban_bond_group_prob:.2f}" if (ban_bond_groups and args.ban_bond_group_prob > 0.0) else "")
@@ -1204,6 +1209,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     full_opt = build_ppo_optimizer(model, lr=ppo_cfg.lr, critic_lr=init_critic_ppo_lr, weight_decay=1e-4)
 
     eval_seeds = [args.eval_seed_start + i for i in range(args.eval_episodes)]
+    eval_episode_modes = [eval_modes[i % len(eval_modes)] for i in range(args.eval_episodes)]
+    eval_boss_ids = (
+        build_curriculum_episode_bosses(
+            eval_episode_modes,
+            eval_modes,
+            eval_boss_weights,
+            cat,
+            rng_seed=args.eval_seed_start,
+        )
+        if eval_boss_weights
+        else None
+    )
     best_score = (-1.0, -1.0, -1.0)  # (win_rate, hidden_clear_rate, avg_rounds_passed)
     best_out = args.best_out or str(Path(args.out).with_name(Path(args.out).stem + "_best.pt"))
 
@@ -1225,6 +1242,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             model,
             modes=eval_modes,
             seeds=eval_seeds,
+            episode_boss_ids=eval_boss_ids,
             num_workers=args.workers,
             deterministic=(args.eval_temp <= 0.0),
             temperature=args.eval_temp,

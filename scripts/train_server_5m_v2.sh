@@ -195,6 +195,7 @@ ABYSS_HIDDEN_CLEAR_BONUS="${ABYSS_HIDDEN_CLEAR_BONUS:-0.25}"
 ABYSS_BOSS_DMG_DEFEAT_BONUS="${ABYSS_BOSS_DMG_DEFEAT_BONUS:-0.5}"
 # Optional targeted overrides (left empty by default for pure general curriculum)
 ABYSS_BOSS_WEIGHTS="${ABYSS_BOSS_WEIGHTS:-}"
+ABYSS_EVAL_BOSS_WEIGHTS="${ABYSS_EVAL_BOSS_WEIGHTS:-}"
 ABYSS_BAN_BANDS="${ABYSS_BAN_BANDS:-}"
 ABYSS_BAN_BAND_PROB="${ABYSS_BAN_BAND_PROB:-0.0}"
 ABYSS_BAN_BOND_GROUPS="${ABYSS_BAN_BOND_GROUPS:-}"
@@ -502,6 +503,7 @@ run_abyss() {
     --hidden-clear-bonus "${ABYSS_HIDDEN_CLEAR_BONUS}" \
     --boss-dmg-defeat-bonus "${ABYSS_BOSS_DMG_DEFEAT_BONUS}" \
     --boss-weights "${ABYSS_BOSS_WEIGHTS}" \
+    --eval-boss-weights "${ABYSS_EVAL_BOSS_WEIGHTS}" \
     --seed "${ABYSS_SEED}" \
     --device "${DEVICE}" \
     ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
