@@ -1054,6 +1054,7 @@ class AsyncActorPool:
         *,
         modes: Sequence[str],
         seeds: Sequence[int],
+        episode_boss_ids: Sequence[str | None] | None = None,
         deterministic: bool = True,
         temperature: float = 0.0,
         break_cycles: bool = True,
@@ -1124,9 +1125,10 @@ class AsyncActorPool:
             next_idx += 1
             mode_id = modes[idx % len(modes)]
             seed = int(seeds[idx])
+            boss_id = episode_boss_ids[idx] if episode_boss_ids is not None else None
             ep_mode[idx] = mode_id
             inflight.add(slot)
-            self._conns[slot].send(("reset", idx, mode_id, seed, ep_cfg, None))
+            self._conns[slot].send(("reset", idx, mode_id, seed, ep_cfg, boss_id))
 
         for w in range(min(self.num_workers, total_eps)):
             _assign_next(w)

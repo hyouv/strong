@@ -592,21 +592,18 @@ function kitBeast(ab) {
         e.profile.noAttack = true;
         const v = -(tv(ab, 'Huge.one_minus_status_resistance', -0.8));
         b.applyStatus(e, 'resist', { source: e, value: v > 0 ? Math.min(1, v) : 0.5 });
-        if (!b.aliveEnemies().some((o) => o !== e && o.defId === TAIL)) {
-          const route = remainingRoute(e);
-          route.start = [e.y, e.x + 1];
-          b.spawnEnemy(TAIL, partOpts(e, [e.y, e.x + 1], route));
-        }
+        // Regulation's h07_11 / h07_11_s templates do not spawn 后兽.
+        // The generic handbook's linkEnemies is an encyclopedia relation, not a summon instruction.
       },
       tick(b, e, a, dt) {
-        // No hp_ratio key on this record: overload once below half health [ASSUMED].
+        // PRTS 矩兽: once below half health, add one occupied block slot.
         if (!a.over && e.hpRatio < 0.5) {
           a.over = true;
           b.addBuff(e, {
             key: 'reg:overload', persist: true, visible: true,
             mods: { moveMul: tv(ab, 'Overload.move_speed', 2), atkPct: tv(ab, 'Overload.atk', 0.5) },
           });
-          e.blockWeight = tv(ab, 'Overload.block_volume', 1);
+          e.blockWeight = (e.blockWeight ?? 1) + tv(ab, 'Overload.block_volume', 1);
           b.fx('phase', { x: e.x, y: e.y, id: e.id, kind: 'overload' });
         }
         a.tram = (a.tram ?? 0) + dt;
@@ -615,15 +612,28 @@ function kitBeast(ab) {
         for (const u of areaAllies(b, e, e.x, e.y, tramR)) hurt(b, e, u, e.s.atk * tramS, 'phys');
       },
       hitIn(c, b, e) {
+        if (c.dmg.type !== 'phys' && c.dmg.type !== 'arts') return;
         const stopped = !!(e.blockedBy || e.s.flags.noMove || (e.route && e.route.waitLeft > 0));
         const dr = stopped ? low : high;
         c.dmg.mul *= Math.max(0, 1 - dr);
+      },
+      // 尚同(被阻挡) is forced once on each new block, not a cooldown skill
+      // while held. The blocked hook also covers a new blocker after release.
+      blocked(c, b, e) {
+        if (combat) castSlot(b, e, combat);
+        const r = bb(combat, 'range_radius', 1.6);
+        const scale = bb(combat, 'combat_atk_scale', 2);
+        for (const u of areaAllies(b, e, e.x, e.y, r)) hurt(b, e, u, e.s.atk * scale, 'phys');
       },
       death(c, b, e) {
         const allies = b.allies().slice();
         for (let i = 0; i < allies.length; i++) {
           const u = allies[i];
-          if (u.alive) hurt(b, e, u, e.s.atk * love, 'phys', { ignoreSelect: true });
+          if (u.alive) b.dealDamage({
+            source: null, credit: e, target: u, amount: e.s.atk * love,
+            type: 'phys', attackType: 'NONE', applyWay: 'NONE', calculation: 'precomputed',
+            dodgeMode: 'ignore', ignoreSelect: true, tags: ['enemyAbility'],
+          });
         }
         const others = b.aliveEnemies().slice();
         for (let i = 0; i < others.length; i++) {
@@ -635,11 +645,6 @@ function kitBeast(ab) {
         }
       },
     },
-    timed(combat, (b, e) => {
-      const r = bb(combat, 'range_radius', 1.6);
-      const scale = bb(combat, 'combat_atk_scale', 2);
-      for (const u of areaAllies(b, e, e.x, e.y, r)) hurt(b, e, u, e.s.atk * scale, 'phys');
-    }, { cond: (b, e) => !!e.blockedBy }),
   ];
 }
 
