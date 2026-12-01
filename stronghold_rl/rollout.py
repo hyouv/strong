@@ -108,6 +108,18 @@ def _make_shm_arrays(
     return cat_arr, cont_arr, valid_arr
 
 
+def active_boss_id(frame: Mapping[str, Any]) -> str | None:
+    """Boss the agent is currently facing: the hidden-core boss once the hidden round starts, else the main boss.
+
+    Mirrors the BOSS-token logic in `codec.encode_frame` so distillation teachers can be routed per decision.
+    """
+    pub = frame["pub"]
+    hidden_round = pub.get("hiddenRound")
+    if hidden_round is not None and int(pub.get("round") or 0) >= int(hidden_round):
+        return pub.get("hiddenBossId")
+    return pub.get("bossId")
+
+
 def prep_state_signature(frame: Mapping[str, Any]) -> tuple[Any, ...]:
     """Observable PREP state signature for detecting move/freeze oscillation cycles."""
     own = frame["own"]
@@ -503,6 +515,7 @@ def _actor_worker_main(
                         repeat_delta,
                         cycle_delta,
                         obs_mask_spec,
+                        active_boss_id(frame),
                     )
                 )
                 return
@@ -623,6 +636,7 @@ class _PendingObs:
     repeat_delta: int
     cycle_delta: int
     mask_spec: ActionMaskSpec
+    boss_id: str | None = None
 
 
 class AsyncActorPool:
@@ -767,6 +781,7 @@ class AsyncActorPool:
                             repeat_delta=msg[10],
                             cycle_delta=msg[11],
                             mask_spec=msg[12],
+                            boss_id=msg[13],
                         )
                     )
                 elif tag == "fatal":
@@ -1030,6 +1045,7 @@ class AsyncActorPool:
                         "done": False,
                         "round_end": False,
                         "is_strategic": (not ob.is_prep) or (a_type in STRATEGIC_ACTION_TYPES),
+                        "boss_id": ob.boss_id,
                     }
                 )
 

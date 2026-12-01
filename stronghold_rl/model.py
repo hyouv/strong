@@ -668,8 +668,13 @@ class StrongholdPolicyNet(nn.Module):
         batch: dict[str, torch.Tensor],
         *,
         label_smoothing: float = 0.0,
+        return_dists: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Fully vectorized evaluation of a batch of composite actions for BC & Masked PPO."""
+        """Fully vectorized evaluation of a batch of composite actions for BC & Masked PPO.
+
+        `return_dists=True` additionally returns every head's full masked log-distribution
+        (`dist_type/src/band/tgt/opt`, conditioned on the batch's realized action prefix) for distillation.
+        """
         cat_ids = batch["cat_ids"]         # [B, N, 8]
         cont_feats = batch["cont_feats"]   # [B, N, CONT_DIM]
         valid_mask = batch["valid_mask"]   # [B, N]
@@ -754,7 +759,18 @@ class StrongholdPolicyNet(nn.Module):
         pred_tgt = tgt_logits.float().masked_fill(~tgt_mask, -1e9).argmax(dim=-1)
         pred_opt = opt_logits.float().masked_fill(~opt_mask, -1e9).argmax(dim=-1)
 
+        dists: dict[str, torch.Tensor] = {}
+        if return_dists:
+            dists = {
+                "dist_type": type_lp_all,
+                "dist_src": src_lp_all,
+                "dist_band": band_lp_all,
+                "dist_tgt": tgt_lp_all,
+                "dist_opt": opt_lp_all,
+            }
+
         return {
+            **dists,
             "log_prob": joint_lp,
             "bc_loss": bc_loss,
             "entropy": joint_ent,

@@ -38,6 +38,7 @@ from .rollout import (
     LP_LOSS_MODES,
     STRATEGIC_ACTION_TYPES,
     AsyncActorPool,
+    active_boss_id,
     mask_opening_diversity,
     prep_state_signature,
 )
@@ -48,6 +49,16 @@ OPENING_ACTION_TYPES: frozenset[int] = frozenset(
         TYPE_BAND,
         TYPE_BAND_SKIP,
     }
+)
+
+
+# (distribution key, legal-mask key, active-flag key) for each autoregressive head of `evaluate_batch`.
+DISTILL_HEADS: tuple[tuple[str, str, str | None], ...] = (
+    ("dist_type", "type_mask", None),
+    ("dist_src", "src_mask", "has_src"),
+    ("dist_band", "band_mask", "has_band"),
+    ("dist_tgt", "tgt_mask", "has_tgt"),
+    ("dist_opt", "opt_mask", "has_opt"),
 )
 
 
@@ -98,6 +109,11 @@ class PPOConfig:
     tier1_ban_bands: tuple[str, ...] = ("band_weakness",)  # mandatory for L1-4 training, including replay mix
     ban_bond_groups: tuple[str, ...] = ()
     ban_bond_group_prob: float = 0.0
+    # Policy distillation. Rows whose active boss == distill_teacher_boss are distilled from the teacher model;
+    # every other row is distilled from the frozen reference (initial) model, i.e. self-distillation.
+    distill_coef: float = 0.0          # 0 disables distillation entirely (recipe unchanged)
+    distill_self_coef: float = -1.0    # coefficient for the self-distillation group (<0 reuses distill_coef)
+    distill_teacher_boss: str = ""     # empty routes every row to the self reference
 
 
 @dataclass
@@ -116,6 +132,7 @@ class _Transition:
     done: bool = False
     round_end: bool = False
     is_strategic: bool = False
+    boss_id: str | None = None
 
 
 def _schedule_linear(start: float, end: float, progress: float) -> float:
@@ -323,12 +340,89 @@ def _compute_ref_log_probs_batched(
     return torch.cat(out_chunks, dim=0)
 
 
+_REFERENCE_KEYS = (
+    "cat_ids",
+    "cont_feats",
+    "valid_mask",
+    "a_type",
+    "a_src",
+    "a_tgt",
+    "a_opt",
+    "type_mask",
+    "src_mask",
+    "has_src",
+    "band_mask",
+    "has_band",
+    "tgt_mask",
+    "has_tgt",
+    "opt_mask",
+    "has_opt",
+)
+
+
+@torch.no_grad()
+def _compute_reference_policy(
+    self_model: StrongholdPolicyNet,
+    teacher_model: StrongholdPolicyNet,
+    is_teacher: torch.Tensor,
+    batch: dict[str, torch.Tensor],
+    *,
+    chunk_size: int = 1024,
+    device: torch.device | str = "cpu",
+    amp_bf16: bool = False,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Per-row reference policy: `teacher_model` on `is_teacher` rows, `self_model` on all others.
+
+    Both models score the *student's* realized action prefix with the rollout's legal masks, so the returned
+    sampled-action log-probs (`[N]`) and full per-head log-distributions (`ref_dist_*`, `[N, K]`) are directly
+    comparable with `StrongholdPolicyNet.evaluate_batch(..., return_dists=True)` of the student.
+    """
+    n = int(batch["a_type"].shape[0])
+    ref_lp = torch.zeros(n, dtype=torch.float32)
+    ref_dists = {
+        "ref_" + dk: torch.zeros(batch[mk].shape, dtype=torch.float32) for dk, mk, _ in DISTILL_HEADS
+    }
+    for model, rows in ((teacher_model, is_teacher.nonzero().flatten()), (self_model, (~is_teacher).nonzero().flatten())):
+        if rows.numel() == 0:
+            continue
+        model.eval()
+        for start in range(0, rows.numel(), chunk_size):
+            idx = rows[start : start + chunk_size]
+            mb = {k: batch[k][idx].to(device, non_blocking=True) for k in _REFERENCE_KEYS}
+            with amp_autocast(device, amp_bf16):
+                out = model.evaluate_batch(mb, return_dists=True)
+            ref_lp[idx] = out["log_prob"].detach().float().cpu()
+            for dk, _, _ in DISTILL_HEADS:
+                ref_dists["ref_" + dk][idx] = out[dk].detach().float().cpu()
+    return ref_lp, ref_dists
+
+
+def distillation_kl(student_out: Mapping[str, torch.Tensor], mb: Mapping[str, torch.Tensor]) -> torch.Tensor:
+    """Per-row forward KL(reference || student) summed over the autoregressive heads (`[B]`).
+
+    Every head is conditioned on the realized action prefix of the rollout; only legal options contribute and
+    heads that are inactive for a row (no source / target / sub-option) contribute exactly zero.
+    """
+    total: torch.Tensor | None = None
+    for dk, mk, ak in DISTILL_HEADS:
+        lp_student = student_out[dk].float()
+        lp_ref = mb["ref_" + dk].float()
+        legal = mb[mk]
+        terms = torch.where(legal, lp_ref.exp() * (lp_ref - lp_student), torch.zeros_like(lp_student)).sum(dim=-1)
+        if ak is not None:
+            terms = terms * mb[ak].to(terms.dtype)
+        total = terms if total is None else total + terms
+    assert total is not None
+    return total
+
+
 def _finalize_ppo_batch(
     all_episodes: list[list[dict[str, Any]]],
     *,
     cfg: PPOConfig,
     ref_model: StrongholdPolicyNet | None,
     device: torch.device | str,
+    teacher_model: StrongholdPolicyNet | None = None,
 ) -> tuple[dict[str, torch.Tensor], int]:
     """Compute GAE advantages/returns, stack rollout tensors, and evaluate frozen BC ref log-probs."""
     flat: list[dict[str, Any]] = []
@@ -421,7 +515,24 @@ def _finalize_ppo_batch(
         "returns": torch.tensor(ret_list, dtype=torch.float32),
     }
 
-    if ref_model is not None and cfg.kl_coef > 0:
+    if cfg.distill_coef > 0.0 and ref_model is not None and teacher_model is not None:
+        # Distillation: teacher rows (active boss == teacher_boss) follow the specialist, every other row follows
+        # the frozen initial policy. The sampled-action anchor (`ref_log_prob`) uses the same per-row reference.
+        teacher_boss = cfg.distill_teacher_boss
+        batch["is_teacher"] = torch.tensor(
+            [bool(teacher_boss) and t.get("boss_id") == teacher_boss for t in flat], dtype=torch.bool
+        )
+        batch["ref_log_prob"], ref_dists = _compute_reference_policy(
+            ref_model,
+            teacher_model,
+            batch["is_teacher"],
+            batch,
+            chunk_size=cfg.ref_eval_batch_size,
+            device=device,
+            amp_bf16=cfg.amp_bf16,
+        )
+        batch.update(ref_dists)
+    elif ref_model is not None and cfg.kl_coef > 0:
         batch["ref_log_prob"] = _compute_ref_log_probs_batched(
             ref_model,
             batch,
@@ -439,6 +550,7 @@ def collect_ppo_rollouts(
     model: StrongholdPolicyNet,
     *,
     ref_model: StrongholdPolicyNet | None = None,
+    teacher_model: StrongholdPolicyNet | None = None,
     num_episodes: int = 8,
     modes: Sequence[str] = SOLO_TIER1_MODES,
     episode_modes: Sequence[str] | None = None,
@@ -462,6 +574,8 @@ def collect_ppo_rollouts(
     model.eval()
     if ref_model is not None:
         ref_model.eval()
+    if teacher_model is not None:
+        teacher_model.eval()
 
     t0 = time.perf_counter()
     n_workers = max(1, min(num_workers, num_episodes))
@@ -523,7 +637,9 @@ def collect_ppo_rollouts(
             ) as tmp_pool:
                 ep_dicts, ep_stats = _run_with_pool(tmp_pool)
 
-        batch, n_trans = _finalize_ppo_batch(ep_dicts, cfg=cfg, ref_model=ref_model, device=device)
+        batch, n_trans = _finalize_ppo_batch(
+            ep_dicts, cfg=cfg, ref_model=ref_model, device=device, teacher_model=teacher_model
+        )
         ep_stats["transitions"] = n_trans
         ep_stats["elapsed_sec"] = round(time.perf_counter() - t0, 2)
         return batch, ep_stats
@@ -694,6 +810,7 @@ def collect_ppo_rollouts(
                             value=act["value"],
                             reward=cfg.step_penalty if is_prep else 0.0,
                             is_strategic=(not is_prep) or (a_type in STRATEGIC_ACTION_TYPES),
+                            boss_id=active_boss_id(frame),
                         )
                     )
                     step_cmds[w] = {
@@ -770,12 +887,15 @@ def collect_ppo_rollouts(
                 "done": t.done,
                 "round_end": t.round_end,
                 "is_strategic": t.is_strategic,
+                "boss_id": t.boss_id,
             }
             for t in ep
         ]
         for ep in all_episodes
     ]
-    batch, n_trans = _finalize_ppo_batch(ep_dicts_sync, cfg=cfg, ref_model=ref_model, device=device)
+    batch, n_trans = _finalize_ppo_batch(
+        ep_dicts_sync, cfg=cfg, ref_model=ref_model, device=device, teacher_model=teacher_model
+    )
     stats = {
         "episodes": len(all_episodes),
         "transitions": n_trans,
@@ -863,6 +983,14 @@ def ppo_update(
     sum_band_max_prob = 0.0
     n_open_batches = 0
     sum_kl_bc = 0.0
+    sum_distill_teacher = 0.0
+    sum_distill_self = 0.0
+    n_distill_teacher_batches = 0
+    n_distill_self_batches = 0
+    use_distill = (
+        c.distill_coef > 0.0 and not critic_only and "ref_dist_type" in rollout and "is_teacher" in rollout
+    )
+    distill_self_coef = c.distill_self_coef if c.distill_self_coef >= 0.0 else c.distill_coef
     sum_approx_kl = 0.0
     sum_clip = 0.0
     n_batches = 0
@@ -881,7 +1009,7 @@ def ppo_update(
                 mb = {k: v[idx].to(device, non_blocking=True) for k, v in rollout.items()}
 
                 with amp_autocast(device, c.amp_bf16):
-                    out = model.evaluate_batch(mb)
+                    out = model.evaluate_batch(mb, return_dists=use_distill)
                 new_lp = out["log_prob"]
                 old_lp = mb["old_log_prob"]
                 adv = mb["advantages"]
@@ -952,6 +1080,21 @@ def ppo_update(
                     )
                     approx_kl = 0.5 * (log_ratio ** 2).mean()
                     clip_frac = ((ratio - 1.0).abs() > c.clip_eps).float().mean()
+                    distill_loss = torch.zeros((), device=device)
+                    if use_distill:
+                        # Group-normalized so the scarce teacher rows are not diluted by the self rows.
+                        kl_rows = distillation_kl(out, mb)
+                        teacher_rows = mb["is_teacher"]
+                        if bool(teacher_rows.any()):
+                            kl_teacher = kl_rows[teacher_rows].mean()
+                            distill_loss = distill_loss + c.distill_coef * kl_teacher
+                            sum_distill_teacher += float(kl_teacher.item())
+                            n_distill_teacher_batches += 1
+                        if bool((~teacher_rows).any()):
+                            kl_self = kl_rows[~teacher_rows].mean()
+                            distill_loss = distill_loss + distill_self_coef * kl_self
+                            sum_distill_self += float(kl_self.item())
+                            n_distill_self_batches += 1
                     loss = (
                         policy_loss
                         + c.vf_coef * value_loss
@@ -959,6 +1102,7 @@ def ppo_update(
                         - c.strategic_ent_coef * strat_ent_bonus
                         + c.kl_coef * kl_bc
                         + c.band_diversity_coef * diversity_loss
+                        + distill_loss
                     )
 
                 optimizer.zero_grad(set_to_none=True)
@@ -1001,6 +1145,8 @@ def ppo_update(
         "band_marginal_entropy": sum_band_marginal_ent / denom,
         "band_max_prob": sum_band_max_prob / denom,
         "kl_to_bc": sum_kl_bc / denom,
+        "distill_kl_teacher": sum_distill_teacher / max(1, n_distill_teacher_batches),
+        "distill_kl_self": sum_distill_self / max(1, n_distill_self_batches),
         "approx_kl": sum_approx_kl / denom,
         "clip_frac": sum_clip / denom,
         "epochs_ran": float(epochs_ran),
@@ -1050,6 +1196,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--kl-coef", type=float, default=0.05, help="Initial KL anchor penalty to reference checkpoint")
     parser.add_argument("--kl-coef-end", type=float, default=-1.0, help="Optional final KL coef for linear annealing (<0 disables)")
     parser.add_argument("--kl-anneal-updates", type=int, default=0, help="Post-warmup updates over which kl_coef anneals (0=all)")
+    parser.add_argument("--teacher-ckpt", type=str, default="", help="Specialist teacher checkpoint distilled on episodes whose active boss is --teacher-boss")
+    parser.add_argument("--teacher-boss", type=str, default="boss_17", help="Boss id routed to --teacher-ckpt; all other rows self-distill from the frozen init/--ref-ckpt policy")
+    parser.add_argument("--distill-coef", type=float, default=0.0, help="Weight of the per-head KL(reference || student) distillation loss (0 disables; recipe unchanged)")
+    parser.add_argument("--distill-self-coef", type=float, default=-1.0, help="Weight for the self-distillation group (<0 reuses --distill-coef)")
     parser.add_argument("--target-kl", type=float, default=0.05)
     parser.add_argument("--minibatch-size", type=int, default=512)
     parser.add_argument("--gamma", type=float, default=0.995, help="Step-wise discount factor (used when --round-discount is off)")
@@ -1093,6 +1243,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--critic-lr-mult must be finite and positive")
     if not math.isfinite(args.critic_lr_min) or args.critic_lr_min < 0.0:
         parser.error("--critic-lr-min must be finite and nonnegative")
+    if not math.isfinite(args.distill_coef) or args.distill_coef < 0.0:
+        parser.error("--distill-coef must be finite and nonnegative")
+    if not math.isfinite(args.distill_self_coef):
+        parser.error("--distill-self-coef must be finite")
+    if args.distill_coef > 0.0:
+        if not args.teacher_ckpt:
+            parser.error("--distill-coef > 0 requires --teacher-ckpt")
+        if not args.teacher_boss:
+            parser.error("--distill-coef > 0 requires --teacher-boss")
+        if not args.init_ckpt:
+            parser.error("--distill-coef > 0 requires --init-ckpt (the self-distillation reference)")
 
     modes = parse_solo_modes(args.modes)
     eval_modes = parse_solo_modes(args.eval_modes) if args.eval_modes else modes
@@ -1107,6 +1268,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     print(
         f"Using device: {describe_device(device)} | modes={modes}"
         + (f" | mix={mix_modes} ({args.mix_ratio_start:.2f}->{args.mix_ratio_end:.2f})" if mix_modes else "")
+        + (
+            f" | distill={args.distill_coef:g}(self={args.distill_self_coef if args.distill_self_coef >= 0.0 else args.distill_coef:g})"
+            f" teacher={args.teacher_ckpt}@{args.teacher_boss}"
+            if args.distill_coef > 0.0
+            else ""
+        )
         + (f" | boss_weights={boss_weights}" if boss_weights else "")
         + (f" | eval_boss_weights={eval_boss_weights}" if eval_boss_weights else "")
         + (f" | ban_bands={ban_bands}@{args.ban_band_prob:.2f}" if (ban_bands and args.ban_band_prob > 0.0) else "")
@@ -1132,7 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         # Force dropout=0.0 in PPO so train() and eval() produce strictly identical policy ratios
         model, _ = load_checkpoint(args.init_ckpt, catalog=cat, device=device, dropout_override=0.0)
         ref_path = args.ref_ckpt or args.init_ckpt
-        use_ref = (args.kl_coef > 0.0) or (args.kl_coef_end > 0.0)
+        use_ref = (args.kl_coef > 0.0) or (args.kl_coef_end > 0.0) or (args.distill_coef > 0.0)
         if use_ref:
             ref_model, _ = load_checkpoint(ref_path, catalog=cat, device=device, dropout_override=0.0)
             for p in ref_model.parameters():
@@ -1144,6 +1311,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         model = StrongholdPolicyNet(catalog=cat, config=PolicyConfig()).to(device)
         ref_model = None
+
+    teacher_model: StrongholdPolicyNet | None = None
+    if args.distill_coef > 0.0:
+        teacher_model, _ = load_checkpoint(args.teacher_ckpt, catalog=cat, device=device, dropout_override=0.0)
+        teacher_model.eval()
+        for p in teacher_model.parameters():
+            p.requires_grad_(False)
+        print(
+            f"Loaded teacher checkpoint {args.teacher_ckpt} for {args.teacher_boss} "
+            f"({sum(p.numel() for p in teacher_model.parameters()):,} params, cfg={teacher_model.cfg}); "
+            f"self-distillation reference: {args.ref_ckpt or args.init_ckpt}",
+            flush=True,
+        )
 
     gamma_intra: float | None = None
     if args.gamma_intra >= 0.0:
@@ -1198,6 +1378,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         tier1_ban_bands=tier1_ban_bands,
         ban_bond_groups=ban_bond_groups,
         ban_bond_group_prob=args.ban_bond_group_prob,
+        distill_coef=args.distill_coef,
+        distill_self_coef=args.distill_self_coef,
+        distill_teacher_boss=args.teacher_boss if args.distill_coef > 0.0 else "",
     )
     init_critic_ppo_lr = compute_critic_ppo_lr(
         ppo_cfg.lr,
@@ -1345,6 +1528,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             rollout, r_stats = collect_ppo_rollouts(
                 model,
                 ref_model=ref_model,
+                teacher_model=teacher_model,
                 num_episodes=args.episodes_per_update,
                 modes=modes,
                 episode_modes=ep_modes,
@@ -1392,6 +1576,12 @@ def main(argv: Sequence[str] | None = None) -> None:
                 if u_stats.get("strategic_entropy", 0.0) > 0.0
                 else ""
             )
+            distill_info = ""
+            if teacher_model is not None and not is_warmup:
+                distill_info = (
+                    f" distill[T rows={float(rollout['is_teacher'].float().mean())*100:.1f}% "
+                    f"kl_T={u_stats['distill_kl_teacher']:.4f} kl_S={u_stats['distill_kl_self']:.4f}]"
+                )
             print(
                 f"[{tag}] "
                 f"win={r_stats['win_rate']*100:.1f}%{hid_info} rounds={r_stats['avg_rounds_passed']:.2f} "
@@ -1399,7 +1589,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 f"({r_stats['elapsed_sec']:.1f}s) | "
                 f"ploss={u_stats['policy_loss']:.4f} vloss={u_stats['value_loss']:.4f} ev={u_stats['explained_var']:.2f} "
                 f"ent={u_stats['entropy']:.3f} e_ent={u_stats['explore_entropy']:.2f}{strat_info} akl={u_stats['approx_kl']:.4f} "
-                f"kl_bc={u_stats['kl_to_bc']:.4f} clip={u_stats['clip_frac']*100:.1f}%{sched_info}{stop_flag}",
+                f"kl_bc={u_stats['kl_to_bc']:.4f}{distill_info} clip={u_stats['clip_frac']*100:.1f}%{sched_info}{stop_flag}",
                 flush=True,
             )
 
