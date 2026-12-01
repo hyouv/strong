@@ -20,9 +20,13 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Slurm copies this script to /var/spool/slurmd/jobNNN/slurm_script, so BASH_SOURCE points at the spool
+# copy, not the repository. Resolve the repo from the submit directory instead.
+ROOT_DIR="${ROOT_DIR:-${SLURM_SUBMIT_DIR:-${PWD}}}"
+[[ -f "${ROOT_DIR}/scripts/slurm/env.sh" ]] || ROOT_DIR="/data/home/dg002863/stronghold"
+export ROOT_DIR
 # shellcheck disable=SC1091
-source "${SCRIPT_DIR}/env.sh"
+source "${ROOT_DIR}/scripts/slurm/env.sh"
 
 export RUN_ID="${RUN_ID:-run01}"
 export EVAL_WORKERS="${EVAL_WORKERS:-$(( SLURM_CPUS_PER_TASK - 4 ))}"
