@@ -1,8 +1,25 @@
 # Stronghold
 
+## 14M → 0.1M 超小模型实验
+
+当前分支 `exp/distill-0.1M` 增加 **99,325 参数**学生（含价值头）：
+`d_model=32, n_heads=4, n_layers=2, dim_ff=64`。继续使用 v0.7.0 的 14M 模型作教师，
+沿用下述轨迹混合、KL/价值蒸馏和评测配方，比较进一步缩小容量的影响。
+
+```bash
+RUN_ID=run01 DEVICE=cuda:1 bash scripts/train_distill_0_1m.sh
+```
+
+日志实时显示并保存至 `logs/distill_0_1m_run01.log`；权重及实验记录在
+`checkpoints/distill_0_1m_run01/`，不会覆盖旧 1M 实验。默认 400 次更新，每次 120 局，
+每 10 次更新评测 400 局。该学生独立随机初始化，不依赖 1M 学生权重。
+
+1M 的发布版本为 **v0.7.1 / distill-1M**，固定在 `d003bbea6a164d3ba1b97fd822b77510c93dc018`。
+仍可用原来的 `train_distill_1m.sh` 运行 1M 配方；Python 入口通过 `--student-size 1m|0.1m` 选择结构。
+
 ## 14M → 1M 模型蒸馏实验
 
-`exp/distill-1M` 分支提供 `scripts/train_distill_1m.sh`，教师默认是 v0.7.0 的
+`scripts/train_distill_1m.sh` 提供原 1M 配方，教师默认是 v0.7.0 的
 `checkpoints/distill_run02_abyss_best.pt`。学生独立随机初始化，结构为
 `d_model=128, n_heads=4, n_layers=3, dim_ff=368`，共 **996,781 参数**（含价值头）。
 通过所有合法动作头的条件 KL 和教师价值回归学习，覆盖 L1–L20 与标准全 Boss 池。

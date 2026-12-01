@@ -25,6 +25,10 @@ from .rollout import AsyncActorPool
 
 
 STUDENT_CONFIG = PolicyConfig(d_model=128, n_heads=4, n_layers=3, dim_ff=368, dropout=0.0)
+STUDENT_PRESETS = {
+    "1m": (STUDENT_CONFIG, 1_000_000),
+    "0.1m": (PolicyConfig(d_model=32, n_heads=4, n_layers=2, dim_ff=64, dropout=0.0), 100_000),
+}
 
 
 def student_fraction(update: int, warmup: int, ramp: int, maximum: float) -> float:
@@ -110,6 +114,8 @@ def main(argv=None):
     ap.add_argument("--teacher", required=True)
     ap.add_argument("--out-dir", required=True, help="New run directory; existing checkpoints are never overwritten")
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--student-size", choices=tuple(STUDENT_PRESETS), default="1m",
+                    help="Student parameter budget: 1m (996,781) or 0.1m (99,325)")
     ap.add_argument("--updates", type=int, default=400)
     ap.add_argument("--episodes-per-update", type=int, default=120)
     ap.add_argument("--workers", type=int, default=32)
@@ -171,13 +177,15 @@ def main(argv=None):
     del teacher_bytes
     teacher, _ = load_checkpoint(frozen, device=device, dropout_override=0.0)
     teacher.eval().requires_grad_(False)
-    student = StrongholdPolicyNet(config=STUDENT_CONFIG).to(device)
+    student_config, parameter_budget = STUDENT_PRESETS[args.student_size]
+    student = StrongholdPolicyNet(config=student_config).to(device)
     params = sum(p.numel() for p in student.parameters())
-    if params > 1000000:
-        raise RuntimeError(f"Student exceeds 1M parameter budget: {params}")
+    if params > parameter_budget:
+        raise RuntimeError(f"Student exceeds {parameter_budget:,} parameter budget: {params}")
     teacher_params = sum(p.numel() for p in teacher.parameters())
     optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=1e-4)
     manifest = {"arguments": vars(args), "student_config": student.cfg.to_dict(), "student_parameters": params,
+                "student_size": args.student_size, "parameter_budget": parameter_budget,
                 "teacher_parameters": teacher_params, "teacher_sha256": teacher_sha,
                 "objective": "conditional forward KL(teacher || student) + teacher-value MSE",
                 "selection": "ABYSS win rate, then overall win rate on fixed L1-20 validation seeds"}
@@ -220,7 +228,7 @@ def main(argv=None):
                                    batch_size=args.batch_size, value_coef=args.value_coef, amp_bf16=args.amp_bf16)
             del batch
             extra = {"update": update, "teacher_sha256": teacher_sha, "distillation": stats,
-                     "student_parameters": params, "modes": modes}
+                     "student_parameters": params, "student_size": args.student_size, "modes": modes}
             record = {**extra, "lr": lr, "student_episode_fraction": student_n / args.episodes_per_update,
                       "rollouts": rollout_stats, "elapsed_sec": round(time.monotonic() - started, 2)}
             print(f"[DISTILL {update}/{args.updates}] KL={stats['kl']:.5f} value_mse={stats['value_mse']:.5f} "

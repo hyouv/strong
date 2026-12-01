@@ -7,19 +7,21 @@ import torch
 from stronghold_rl.bc import load_checkpoint, save_checkpoint
 from stronghold_rl.codec import CONT_DIM, NUM_ACTION_TYPES, NUM_CAT_FIELDS, NUM_SUB_OPTS, NUM_TOKENS, TYPE_BAND, TYPE_READY
 from stronghold_rl.distill_small import (
-    STUDENT_CONFIG, distill_update, evaluate_student, label_teacher, main, student_fraction,
+    STUDENT_CONFIG, STUDENT_PRESETS, distill_update, evaluate_student, label_teacher, main, student_fraction,
 )
 from stronghold_rl.model import PolicyConfig, StrongholdPolicyNet
 from stronghold_rl.ppo import distillation_kl
 
 
-def test_student_capacity_and_checkpoint_roundtrip(tmp_path):
-    model = StrongholdPolicyNet(config=STUDENT_CONFIG)
-    assert sum(p.numel() for p in model.parameters()) == 996781
+@pytest.mark.parametrize("size,expected", [("1m", 996781), ("0.1m", 99325)])
+def test_student_capacity_and_checkpoint_roundtrip(tmp_path, size, expected):
+    config, budget = STUDENT_PRESETS[size]
+    model = StrongholdPolicyNet(config=config)
+    assert sum(p.numel() for p in model.parameters()) == expected <= budget
     path = tmp_path / "small.pt"
     save_checkpoint(model, path, {"update": 1})
     restored, extra = load_checkpoint(path, device="cpu")
-    assert restored.cfg == STUDENT_CONFIG
+    assert restored.cfg == config
     assert extra["update"] == 1
     assert all(torch.equal(v, restored.state_dict()[k]) for k, v in model.state_dict().items())
 
@@ -28,7 +30,7 @@ def test_different_architectures_learn_soft_targets_without_changing_teacher():
     torch.set_num_threads(1)
     torch.manual_seed(42)
     teacher = StrongholdPolicyNet(config=PolicyConfig(d_model=64, n_heads=4, n_layers=2, dim_ff=128))
-    student = StrongholdPolicyNet(config=PolicyConfig(d_model=32, n_heads=4, n_layers=1, dim_ff=64))
+    student = StrongholdPolicyNet(config=STUDENT_PRESETS["0.1m"][0])
     teacher.eval().requires_grad_(False)
     before = copy.deepcopy(teacher.state_dict())
     n = 4
