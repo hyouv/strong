@@ -1,8 +1,23 @@
 # Stronghold
 
+## 小模型蒸馏实验（exp/distill-small）
+
+当前分支统一保留 1M、0.1M 和 10K 三个学生配置，均直接向 v0.7.0 的 14M 教师学习。
+10K 配置为 `d_model=4, n_heads=1, n_layers=2, dim_ff=56`，共 **9,889 参数**（含价值头）。
+它沿用既有蒸馏目标、轨迹混合和评测流程，用于检验极窄表示的容量极限。
+
+```bash
+RUN_ID=run01 DEVICE=cuda:1 bash scripts/train_distill_10k.sh
+```
+
+默认 400 次更新，每次 120 局，每 10 次更新评测 400 局；日志实时显示并保存到
+`logs/distill_10k_run01.log`，权重及记录位于 `checkpoints/distill_10k_run01/`。
+`best.pt` 按学生深渊胜率选取，`last.pt` 每次更新保存。相同 RUN_ID 已有输出时会拒绝覆盖。
+Python 入口可以通过 `--student-size 1m|0.1m|10k` 选择结构。
+
 ## 14M → 0.1M 超小模型实验
 
-当前分支 `exp/distill-0.1M` 增加 **99,325 参数**学生（含价值头）：
+`distill-0.1M` 标签对应 **99,325 参数**学生（含价值头）：
 `d_model=32, n_heads=4, n_layers=2, dim_ff=64`。继续使用 v0.7.0 的 14M 模型作教师，
 沿用下述轨迹混合、KL/价值蒸馏和评测配方，比较进一步缩小容量的影响。
 
@@ -15,7 +30,7 @@ RUN_ID=run01 DEVICE=cuda:1 bash scripts/train_distill_0_1m.sh
 每 10 次更新评测 400 局。该学生独立随机初始化，不依赖 1M 学生权重。
 
 1M 的发布版本为 **v0.7.1 / distill-1M**，固定在 `d003bbea6a164d3ba1b97fd822b77510c93dc018`。
-仍可用原来的 `train_distill_1m.sh` 运行 1M 配方；Python 入口通过 `--student-size 1m|0.1m` 选择结构。
+仍可用原来的 `train_distill_1m.sh` 运行 1M 配方。
 
 ## 14M → 1M 模型蒸馏实验
 

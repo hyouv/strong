@@ -13,7 +13,7 @@ from stronghold_rl.model import PolicyConfig, StrongholdPolicyNet
 from stronghold_rl.ppo import distillation_kl
 
 
-@pytest.mark.parametrize("size,expected", [("1m", 996781), ("0.1m", 99325)])
+@pytest.mark.parametrize("size,expected", [("1m", 996781), ("0.1m", 99325), ("10k", 9889)])
 def test_student_capacity_and_checkpoint_roundtrip(tmp_path, size, expected):
     config, budget = STUDENT_PRESETS[size]
     model = StrongholdPolicyNet(config=config)
@@ -26,11 +26,12 @@ def test_student_capacity_and_checkpoint_roundtrip(tmp_path, size, expected):
     assert all(torch.equal(v, restored.state_dict()[k]) for k, v in model.state_dict().items())
 
 
-def test_different_architectures_learn_soft_targets_without_changing_teacher():
+@pytest.mark.parametrize("size", ["0.1m", "10k"])
+def test_different_architectures_learn_soft_targets_without_changing_teacher(size):
     torch.set_num_threads(1)
     torch.manual_seed(42)
     teacher = StrongholdPolicyNet(config=PolicyConfig(d_model=64, n_heads=4, n_layers=2, dim_ff=128))
-    student = StrongholdPolicyNet(config=STUDENT_PRESETS["0.1m"][0])
+    student = StrongholdPolicyNet(config=STUDENT_PRESETS[size][0])
     teacher.eval().requires_grad_(False)
     before = copy.deepcopy(teacher.state_dict())
     n = 4
@@ -58,7 +59,7 @@ def test_different_architectures_learn_soft_targets_without_changing_teacher():
     with torch.no_grad():
         initial = distillation_kl(student.evaluate_batch(batch, return_dists=True), batch).mean().item()
     optimizer = torch.optim.AdamW(student.parameters(), lr=1e-3)
-    stats = distill_update(student, optimizer, batch, device="cpu", epochs=12, batch_size=4,
+    stats = distill_update(student, optimizer, batch, device="cpu", epochs=40 if size == "10k" else 12, batch_size=4,
                            value_coef=0.1, amp_bf16=False)
     with torch.no_grad():
         final = distillation_kl(student.evaluate_batch(batch, return_dists=True), batch).mean().item()

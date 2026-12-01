@@ -28,6 +28,7 @@ STUDENT_CONFIG = PolicyConfig(d_model=128, n_heads=4, n_layers=3, dim_ff=368, dr
 STUDENT_PRESETS = {
     "1m": (STUDENT_CONFIG, 1_000_000),
     "0.1m": (PolicyConfig(d_model=32, n_heads=4, n_layers=2, dim_ff=64, dropout=0.0), 100_000),
+    "10k": (PolicyConfig(d_model=4, n_heads=1, n_layers=2, dim_ff=56, dropout=0.0), 10_000),
 }
 
 
@@ -115,7 +116,7 @@ def main(argv=None):
     ap.add_argument("--out-dir", required=True, help="New run directory; existing checkpoints are never overwritten")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--student-size", choices=tuple(STUDENT_PRESETS), default="1m",
-                    help="Student parameter budget: 1m (996,781) or 0.1m (99,325)")
+                    help="Student parameter budget: 1m (996,781), 0.1m (99,325), or 10k (9,889)")
     ap.add_argument("--updates", type=int, default=400)
     ap.add_argument("--episodes-per-update", type=int, default=120)
     ap.add_argument("--workers", type=int, default=32)
