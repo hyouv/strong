@@ -20,7 +20,13 @@ RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_distill.sh all
 ```sh
 module load miniforge/25.3.1          # 该集群 module 版 python 缺 _ctypes，必须用 miniforge
 python -m venv .venv && . .venv/bin/activate
-pip install -i https://pypi.tuna.tsinghua.edu.cn/simple torch==2.6.0 numpy psutil pytest orjson
+
+# 关键：dg50 的卡是 RTX 5090（Blackwell, sm_120），必须用 cu128 的 torch。
+# cu124 只到 sm_90，运行时直接报 "no kernel image is available for execution on the device"。
+pip install --no-cache-dir \
+  "https://mirrors.aliyun.com/pytorch-wheels/cu128/torch-2.7.1%2Bcu128-cp312-cp312-manylinux_2_28_x86_64.whl" \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple numpy psutil pytest orjson
 pip install -e .
 
 mkdir -p .tools/node && cd .tools
