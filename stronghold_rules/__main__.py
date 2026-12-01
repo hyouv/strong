@@ -8,9 +8,8 @@ from .policy import RulePolicy
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--variant', default='v3', choices=['v1','v2','v3','v4'])
-    args = ap.parse_args()
-    policy = RulePolicy(args.variant)
+    ap.parse_args()
+    policy = RulePolicy()
     for line in sys.stdin:
         request = json.loads(line)
         frame = request.get('frame', request)

@@ -26,9 +26,8 @@ def test_engine_coordinate_convention():
     assert [list(RulePolicy.rotated(1,2,d)) for d in ('RIGHT','UP','LEFT','DOWN')] == expected
 
 
-@pytest.mark.parametrize('variant', ['v1', 'v2', 'v3', 'v4'])
-def test_opening_and_action_order_invariance(variant):
-    policy = RulePolicy(variant)
+def test_opening_and_action_order_invariance():
+    policy = RulePolicy()
     f = opening()
     before = deepcopy(f)
     expected = f['actions'][policy.act(f)]
@@ -63,8 +62,3 @@ def test_json_lines_endpoint():
     replies = [json.loads(line) for line in out.splitlines()]
     assert replies[0] == replies[1]
     assert replies[0]['action'] == f['actions'][replies[0]['action_key']]
-
-
-def test_unknown_variant_fails_closed():
-    with pytest.raises(ValueError):
-        RulePolicy('neural_fallback')

@@ -55,10 +55,7 @@ def stable_action(a):
 
 
 class RulePolicy:
-    def __init__(self, variant='v3'):
-        if variant not in ('v1', 'v2', 'v3', 'v4'):
-            raise ValueError(variant)
-        self.variant = variant
+    def __init__(self):
         self.data = metadata()
 
     def meta(self, p):
@@ -86,7 +83,7 @@ class RulePolicy:
                         if b in disabled:
                             continue
                         if b == 'lethaniaShip':
-                            val += (24 if self.variant != 'v1' else 12) if bonds[b] < 6 else 0
+                            val += 24 if bonds[b] < 6 else 0
                         elif b in ('arcaneShip', 'preciShip'):
                             val += 8 if bonds[b] < 3 else 0
                 else:
@@ -136,17 +133,16 @@ class RulePolicy:
             coverage += 4 * paths.get((r, c), 0)
         # Small deterministic tie-break preferences: face right and protect exits.
         result = coverage + (10 - c) * .04 + (.01 if direction == 'RIGHT' else 0)
-        if self.variant in ('v3', 'v4'):
-            active_boss = pub.get('hiddenBossId') if pub['round'] == pub.get('hiddenRound') else pub.get('bossId')
-            advance = boss and active_boss != 'boss_2'
-            if m.get('profession') == 'MEDIC':
-                spec = '12,4,R 12,3,R 11,4,R 12,5,D 10,4,R' if advance else '12,4,R 12,3,D 12,5,D 11,4,R 10,4,R'
-                result = .1 * result + formation_scores(spec).get((r,c,direction), 0)
-            elif not melee:
-                spec = BOSS_FORMATION if advance else FORMATIONS.get((pub.get('stageId') or '')[-2:], '')
-                result = .1 * result + formation_scores(spec).get((r,c,direction), 0)
-            elif advance:
-                result += 2 * (c - 3)
+        active_boss = pub.get('hiddenBossId') if pub['round'] == pub.get('hiddenRound') else pub.get('bossId')
+        advance = boss and active_boss != 'boss_2'
+        if m.get('profession') == 'MEDIC':
+            spec = '12,4,R 12,3,R 11,4,R 12,5,D 10,4,R' if advance else '12,4,R 12,3,D 12,5,D 11,4,R 10,4,R'
+            result = .1 * result + formation_scores(spec).get((r,c,direction), 0)
+        elif not melee:
+            spec = BOSS_FORMATION if advance else FORMATIONS.get((pub.get('stageId') or '')[-2:], '')
+            result = .1 * result + formation_scores(spec).get((r,c,direction), 0)
+        elif advance:
+            result += 2 * (c - 3)
         return result
 
     def act(self, frame, prep_steps=0):
@@ -191,18 +187,10 @@ class RulePolicy:
                 val -= 60 if m.get('name') not in ('艾雅法拉', '霍尔海雅', '黑键') else 30 * elites[base]
             if not elites[base] and 'lethaniaShip' in m.get('bonds', []):
                 val += 12
-            if self.variant != 'v1' and not elites[base] and m.get('name') in ('地灵', '折光', '复奏'):
+            if not elites[base] and m.get('name') in ('地灵', '折光', '复奏'):
                 val += 20
             if len(wanted) < own.get('deployCap', 8):
                 val += 15
-            if self.variant == 'v4':
-                core = m.get('name') in ('艾雅法拉', '霍尔海雅', '黑键')
-                if core and not elites[base]:
-                    val += 40
-                if not core and n == 0 and (elites[base] or (rnd >= 8 and m.get('tier', 1) <= 3)):
-                    return -100
-                if rnd > 1 and n == 0 and self.strength(p) <= 17:
-                    return -100
             return val
 
         for t, source in [('g.commandChoice', own.get('commandDraft')), ('g.choice', own.get('personalChoice') or pub.get('sp'))]:
@@ -211,13 +199,12 @@ class RulePolicy:
                 def card_score(a):
                     card = next((c for j,c in enumerate(cards) if c.get('idx', j) == a['idx']), {})
                     tier = card.get('tier') or 0
-                    if self.variant != 'v1':
-                        bounties = {c['effectId']: c for c in self.data['choices']['cards']['bounty']}
-                        c = bounties.get(card.get('id'))
-                        if c:
-                            # Teacher repeatedly picks W or Big Bob over the harder
-                            # R9 contracts; for unseen contracts choose lower tier.
-                            return {'enemyeffect_b_13': 10, 'enemyeffect_b_10': 9}.get(card.get('id'), -tier)
+                    bounties = {c['effectId']: c for c in self.data['choices']['cards']['bounty']}
+                    c = bounties.get(card.get('id'))
+                    if c:
+                        # Teacher repeatedly picks W or Big Bob over the harder
+                        # R9 contracts; for unseen contracts choose lower tier.
+                        return {'enemyeffect_b_13': 10, 'enemyeffect_b_10': 9}.get(card.get('id'), -tier)
                     return tier
                 return choose(by_type[t], card_score)
         if by_type['g.reward']:
@@ -225,10 +212,8 @@ class RulePolicy:
 
         # The observed upgrade envelope: R4 -> 2, R6 -> 3, R7 -> 4.
         target = 4 if rnd >= 7 else 3 if rnd >= 6 else 2 if rnd >= 4 else 1
-        if self.variant != 'v1' and rnd == 7 and not any(b.get('active') and b['bondId'] == 'lethaniaShip' for b in own['bonds']):
+        if rnd == 7 and not any(b.get('active') and b['bondId'] == 'lethaniaShip' for b in own['bonds']):
             target = 3
-        if self.variant == 'v4' and rnd >= 12 and all(elites[k] for k in ('chess_char_4_02_a', 'chess_char_4_01_a', 'chess_char_4_18_a')):
-            target = 5
         buy_indices = by_type['g.buy']
         buy = choose(buy_indices, lambda a: purchase(shop['slots'][a['slot']])) if buy_indices else None
         buy_score = purchase(shop['slots'][acts[buy]['slot']]) if buy is not None else -100
