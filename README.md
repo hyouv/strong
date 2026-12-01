@@ -1,6 +1,27 @@
 # Stronghold
 
-本分支 `adhoc/boss17-only` 已扩展为 **boss_17 专家教师 + 按 Boss 路由的策略蒸馏**：遇到 boss_17 的决策向专家教师学习，其余决策向当前阶段初始权重自蒸馏；隐藏核心回合使用隐藏 Boss 身份，因此不会误用 boss_17 教师。单人普通 Boss 池已恢复为标准的 10 Boss 随机池。
+## 14M → 1M 模型蒸馏实验
+
+`codex/distill-1m` 分支提供 `scripts/train_distill_1m.sh`，教师默认是 v0.7.0 的
+`checkpoints/distill_run02_abyss_best.pt`。学生独立随机初始化，结构为
+`d_model=128, n_heads=4, n_layers=3, dim_ff=368`，共 **996,781 参数**（含价值头）。
+通过所有合法动作头的条件 KL 和教师价值回归学习，覆盖 L1–L20 与标准全 Boss 池。
+前 20 次更新只采集教师轨迹，之后逐步加入学生轨迹，并由教师重新标注这些状态；第 200 次起学生轨迹占 50%。
+此入口使用纯蒸馏目标，不执行 PPO，也不加载 14M 权重作为学生初始化。
+
+```bash
+RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_distill_1m.sh
+```
+
+默认 400 次更新，每次 120 局、2 个训练 epoch；每 10 次更新进行 400 局独立学生评测
+（L1–L20 各 20 局，T=0，关闭循环打断），按深渊胜率、再按总体胜率选择 best。
+固定验证集用于训练选模，不替代最终独立种子的大评测。控制台实时显示并保存到
+`logs/distill_1m_run01.log`；学生权重在 `checkpoints/distill_1m_run01/{best,last}.pt`，
+该目录还保存冻结教师、参数配置和逐更新指标。已有运行目录非空时会拒绝覆盖，重新实验须换 RUN_ID。
+可用 `UPDATES`、`WORKERS`、`EPISODES_PER_UPDATE`、`EVAL_EVERY`、`EVAL_EPISODES` 环境变量调整规模，
+其余参数见 `python -m stronghold_rl.distill_small --help`，可直接追加到启动脚本后。
+
+此前的 `adhoc/boss17-only` 实验已扩展为 **boss_17 专家教师 + 按 Boss 路由的策略蒸馏**：遇到 boss_17 的决策向专家教师学习，其余决策向当前阶段初始权重自蒸馏；隐藏核心回合使用隐藏 Boss 身份，因此不会误用 boss_17 教师。单人普通 Boss 池已恢复为标准的 10 Boss 随机池。
 
 保留原有 hard / abyss 训练配方，从原模型权重开始依次蒸馏两个阶段：
 
