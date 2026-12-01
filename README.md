@@ -1,6 +1,15 @@
 # Stronghold
 
-本分支 `adhoc/boss17-only` 将单人普通 Boss 固定为矩兽，包含 BC、PPO 回放与评测；隐藏核心沿用原规则。运行 `RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_boss17.sh all` 完成 BC → normal → hard → abyss。输出使用独立的 `boss17_run01_*` 路径；续训下一阶段时保留相同 `RUN_ID`。
+本分支 `adhoc/boss17-only` 已扩展为 **boss_17 专家教师 + 按 Boss 路由的策略蒸馏**：遇到 boss_17 的决策向专家教师学习，其余决策向当前阶段初始权重自蒸馏；隐藏核心回合使用隐藏 Boss 身份，因此不会误用 boss_17 教师。单人普通 Boss 池已恢复为标准的 10 Boss 随机池。
+
+保留原有 hard / abyss 训练配方，从原模型权重开始依次蒸馏两个阶段：
+
+```sh
+INIT_CKPT=checkpoints/v2feat_14m_bc01_abyss_ft200_best.pt \
+RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_distill.sh all
+```
+
+输出为 `distill_run01_{hard,abyss}_{last,best}.pt`，日志为 `logs/distill_run01_<stage>.log`。`DISTILL_COEF` 与 `DISTILL_SELF_COEF` 分别控制教师和自蒸馏组权重；`eval_boss17 [ckpt...]` 可用相同 seed 对比多个权重。若仍要重跑旧的纯 boss_17 专家实验，先执行 `git checkout ea0cace -- simulator/engine/data/versions/act3autochess-v3_1/config.json`，再使用 `train_boss17.sh`；该脚本会检查并拒绝在标准多 Boss 池上误启动。
 
 明日方舟「卫戍协议」无界面模拟器与 BC / PPO 训练工具，规则版本为 `act3autochess@V3_1`。当前 v2 模型默认约 14M 参数、121 个观测 token，支持 CUDA BF16。
 

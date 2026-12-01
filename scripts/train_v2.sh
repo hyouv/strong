@@ -239,6 +239,23 @@ if [[ "${AMP_BF16}" == "1" ]]; then
   AMP_EXTRA_ARGS+=(--amp-bf16)
 fi
 
+# ---- Optional policy distillation (HARD / ABYSS only; see scripts/train_distill.sh) -------------------
+# Unset DISTILL_TEACHER_CKPT leaves the recipe unchanged. When set, rollout rows whose active boss is
+# DISTILL_TEACHER_BOSS are distilled from the specialist teacher and every other row from the frozen stage-init policy.
+DISTILL_TEACHER_CKPT="${DISTILL_TEACHER_CKPT:-}"
+DISTILL_TEACHER_BOSS="${DISTILL_TEACHER_BOSS:-boss_17}"
+DISTILL_COEF="${DISTILL_COEF:-1.0}"
+DISTILL_SELF_COEF="${DISTILL_SELF_COEF:--1}"   # <0 reuses DISTILL_COEF
+DISTILL_EXTRA_ARGS=()
+if [[ -n "${DISTILL_TEACHER_CKPT}" ]]; then
+  DISTILL_EXTRA_ARGS+=(
+    --teacher-ckpt "${DISTILL_TEACHER_CKPT}"
+    --teacher-boss "${DISTILL_TEACHER_BOSS}"
+    --distill-coef "${DISTILL_COEF}"
+    --distill-self-coef "${DISTILL_SELF_COEF}"
+  )
+fi
+
 mkdir -p data checkpoints logs
 TS="$(date +%Y%m%d_%H%M%S)"
 STAGE="${1:-all}"
@@ -257,6 +274,9 @@ preflight() {
   fi
   echo "  MODEL          : d=${D_MODEL}, heads=${N_HEADS}, layers=${N_LAYERS}, ff=${DIM_FF}, bc_drop=${DROPOUT}, amp_bf16=${AMP_BF16}"
   echo "  ANTI-COLLAPSE  : unified 1-8 BC (ls=${BC_LABEL_SMOOTHING}), decoupled s_ent_c, gae_lambda_intra=${PPO_GAE_LAMBDA_INTRA}, opening_mc_adv=${PPO_OPENING_MC_ADV}, critic_lr=${PPO_CRITIC_LR_MULT}x(min=${PPO_CRITIC_LR_MIN}), lp_loss_mode=${PPO_LP_LOSS_MODE}, target_kl=${PPO_TARGET_KL}"
+  if [[ -n "${DISTILL_TEACHER_CKPT}" ]]; then
+    echo "  DISTILL        : teacher=${DISTILL_TEACHER_CKPT} boss=${DISTILL_TEACHER_BOSS} coef=${DISTILL_COEF} self_coef=${DISTILL_SELF_COEF} (hard/abyss only)"
+  fi
   echo "  LOG_FILE       : ${LOG_FILE}"
   echo "========================================================================"
   "${PYTHON_BIN}" -c "
@@ -443,6 +463,7 @@ run_hard() {
     --defeat-reward -1.5 \
     --hidden-clear-bonus "${HARD_HIDDEN_CLEAR_BONUS}" \
     --seed "${HARD_SEED}" \
+    ${DISTILL_EXTRA_ARGS[@]+"${DISTILL_EXTRA_ARGS[@]}"} \
     --device "${DEVICE}" \
     ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --eval-episodes "${HARD_EVAL_EPISODES}" \
@@ -521,6 +542,7 @@ run_abyss() {
     --boss-weights "${ABYSS_BOSS_WEIGHTS}" \
     --eval-boss-weights "${ABYSS_EVAL_BOSS_WEIGHTS}" \
     --seed "${ABYSS_SEED}" \
+    ${DISTILL_EXTRA_ARGS[@]+"${DISTILL_EXTRA_ARGS[@]}"} \
     --device "${DEVICE}" \
     ${AMP_EXTRA_ARGS[@]+"${AMP_EXTRA_ARGS[@]}"} \
     --eval-episodes "${ABYSS_EVAL_EPISODES}" \
