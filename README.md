@@ -1,5 +1,18 @@
 # Stronghold
 
+## 教师行为的确定性规则提炼实验
+
+`exp/rule-distillation` 提供不依赖 checkpoint、PyTorch 或 LLM API 的规则策略，
+默认策略为完成 3,000 局模拟器评测的冻结版本 `v3`，
+实验聚焦非 `boss_17` 的通用行为，最终测试保持标准全 Boss 池。
+分析工具、原始轨迹、评测数据和实验报告单独保存在仓库外，不作为运行依赖。
+接口每行接收 `{"frame": <玩家观测>, "prep_steps": 0}`，返回合法动作索引及动作内容。
+从仓库根目录运行，需要随仓库提供的公开静态游戏数据；相同观测产生相同动作。
+
+```sh
+python3 -m stronghold_rules --variant v3 < observations.jsonl
+```
+
 本分支 `adhoc/boss17-only` 已扩展为 **boss_17 专家教师 + 按 Boss 路由的策略蒸馏**：遇到 boss_17 的决策向专家教师学习，其余决策向当前阶段初始权重自蒸馏；隐藏核心回合使用隐藏 Boss 身份，因此不会误用 boss_17 教师。单人普通 Boss 池已恢复为标准的 10 Boss 随机池。
 
 保留原有 hard / abyss 训练配方，从原模型权重开始依次蒸馏两个阶段：
