@@ -4,6 +4,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export ROOT_DIR="${ROOT_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "${ROOT_DIR}"
+# The boss_17-only solo pools live in simulator/engine/data/versions/act3autochess-v3_1/config.json at
+# commit ea0cace. The distillation work restored the stock multi-boss pools, so refuse to run silently
+# as an all-boss experiment: `git checkout ea0cace -- <that config.json>` re-enables this launcher.
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+  if [[ -x "${ROOT_DIR}/.venv/bin/python" ]]; then PYTHON_BIN="${ROOT_DIR}/.venv/bin/python"; else PYTHON_BIN=python3; fi
+fi
+PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON_BIN}" -c "
+from stronghold_rl.catalog import get_catalog
+bad = [m for m, p in get_catalog().mode_boss_weights.items() if m.startswith('mode_single') and [b for b, _ in p] != ['boss_17']]
+raise SystemExit(1 if bad else 0)
+" || { echo 'ERROR: solo boss pools are not boss_17-only (see comment above); refusing to run.' >&2; exit 1; }
 STAGE="${1:-all}"
 case "${STAGE}" in
   all|bc|ppo|normal|hard|abyss|eval_normal|eval_hard|eval_abyss) ;;

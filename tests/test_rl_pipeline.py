@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
 import gzip
 import io
 import json
@@ -649,12 +648,7 @@ def test_boss_curriculum_and_boss_damage_shaping() -> None:
     abyss = parse_solo_modes("15-20")
     earlier = parse_solo_modes("1-14")
     ep_modes = build_curriculum_episode_modes(120, abyss, mix_modes=earlier, mix_ratio=0.2)
-    # Keep the generic weighting test independent of this branch's solo boss restriction.
-    sampling_cat = replace(cat, mode_boss_weights={
-        **cat.mode_boss_weights,
-        **{m: cat.mode_boss_weights["mode_multi_abyss"] for m in abyss},
-    })
-    ep_bosses = build_curriculum_episode_bosses(ep_modes, abyss, bw, sampling_cat, rng_seed=42)
+    ep_bosses = build_curriculum_episode_bosses(ep_modes, abyss, bw, cat, rng_seed=42)
     assert len(ep_bosses) == 120
     # Replay episodes must keep None; target episodes must get valid boss IDs with boss_17 oversampled
     for m, b in zip(ep_modes, ep_bosses):
@@ -673,7 +667,7 @@ def test_boss_curriculum_and_boss_damage_shaping() -> None:
             model,
             num_episodes=2,
             modes=("mode_single_15",),
-            episode_bosses=("boss_17", "boss_17"),
+            episode_bosses=("boss_17", "boss_4"),
             seed_start=26000,
             num_workers=2,
             ppo_cfg=cfg,
