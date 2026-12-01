@@ -18,7 +18,7 @@ RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_distill.sh all
 首次部署（在登录节点执行一次）：
 
 ```sh
-module load python/3.11.12
+module load miniforge/25.3.1          # 该集群 module 版 python 缺 _ctypes，必须用 miniforge
 python -m venv .venv && . .venv/bin/activate
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple torch==2.6.0 numpy psutil pytest orjson
 pip install -e .

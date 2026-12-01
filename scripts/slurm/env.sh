@@ -2,8 +2,9 @@
 # Shared environment for Slurm jobs on the dg50 cluster (Rocky 8.10 + environment modules).
 # Sourced by the *.sbatch scripts. Also safe to source by hand on a compute node.
 #
-# Why the explicit module load: the login node ships Python 3.6.8, which is below the project's
-# requires-python (>=3.10). module python/3.11.12 mirrors the 3.11 the checkpoints were trained with.
+# Why miniforge and not module python/3.11.12: the cluster's module Python is built without libffi,
+# so its `_ctypes` extension is missing entirely and `import torch` dies on `import ctypes`.
+# The miniforge build is self-contained. The venv is created from it (Python 3.12).
 # CUDA is intentionally NOT loaded: the torch 2.6.0 wheel bundles its own cu124 runtime.
 set -euo pipefail
 
@@ -13,7 +14,7 @@ if ! command -v module >/dev/null 2>&1; then
   # shellcheck disable=SC1091
   source /etc/profile.d/modules.sh
 fi
-module load python/3.11.12
+module load miniforge/25.3.1
 
 cd "${ROOT_DIR}"
 
