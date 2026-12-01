@@ -2,7 +2,7 @@
 
 ## 14M → 1M 模型蒸馏实验
 
-`codex/distill-1m` 分支提供 `scripts/train_distill_1m.sh`，教师默认是 v0.7.0 的
+`exp/distill-1M` 分支提供 `scripts/train_distill_1m.sh`，教师默认是 v0.7.0 的
 `checkpoints/distill_run02_abyss_best.pt`。学生独立随机初始化，结构为
 `d_model=128, n_heads=4, n_layers=3, dim_ff=368`，共 **996,781 参数**（含价值头）。
 通过所有合法动作头的条件 KL 和教师价值回归学习，覆盖 L1–L20 与标准全 Boss 池。
