@@ -11,6 +11,41 @@ RUN_ID=run01 DEVICE=cuda:0 bash scripts/train_distill.sh all
 
 输出为 `distill_run01_{hard,abyss}_{last,best}.pt`，日志为 `logs/distill_run01_<stage>.log`。`DISTILL_COEF` 与 `DISTILL_SELF_COEF` 分别控制教师和自蒸馏组权重；`eval_boss17 [ckpt...]` 可用相同 seed 对比多个权重。若仍要重跑旧的纯 boss_17 专家实验，先执行 `git checkout ea0cace -- simulator/engine/data/versions/act3autochess-v3_1/config.json`，再使用 `train_boss17.sh`；该脚本会检查并拒绝在标准多 Boss 池上误启动。
 
+### 在 Slurm 集群上运行
+
+`scripts/slurm/` 只是集群适配层，训练配方仍完全由 `scripts/train_distill.sh` 定义。登录节点没有 GPU，也不装 `nvidia-smi`，所有 GPU 工作都必须经 `sbatch` 提交。
+
+首次部署（在登录节点执行一次）：
+
+```sh
+module load python/3.11.12
+python -m venv .venv && . .venv/bin/activate
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple torch==2.6.0 numpy psutil pytest orjson
+pip install -e .
+
+mkdir -p .tools/node && cd .tools
+curl -fsSL -o node.tar.xz \
+  https://registry.npmmirror.com/-/binary/node/v22.20.0/node-v22.20.0-linux-x64.tar.xz
+tar -xJf node.tar.xz -C node --strip-components=1 && rm -f node.tar.xz && cd ..
+```
+
+提交（必须在仓库根目录，`--output` 是相对路径）：
+
+```sh
+sbatch scripts/slurm/smoke.sbatch          # 7 轮冒烟，先验证 GPU / Node / 蒸馏路由
+sbatch scripts/slurm/distill.sbatch        # 正式训练（hard -> abyss）
+
+# 分两段提交，排期更容易拿到卡
+H=$(sbatch --parsable --job-name=distill-hard  --time=08:00:00 scripts/slurm/distill.sbatch)
+STAGE=abyss sbatch --job-name=distill-abyss --time=16:00:00 \
+  --dependency=afterok:${H} scripts/slurm/distill.sbatch
+
+sbatch scripts/slurm/eval_boss17.sbatch    # 逐 Boss 评测
+```
+
+`torch 2.6.0` 在 PyPI 上的 Linux wheel 自带 cu124 运行时，与权重训练环境一致，因此不需要 `module load cuda`。直连清华 PyPI 与 npmmirror 均可用，无需代理。
+
+
 明日方舟「卫戍协议」无界面模拟器与 BC / PPO 训练工具，规则版本为 `act3autochess@V3_1`。当前 v2 模型默认约 14M 参数、121 个观测 token，支持 CUDA BF16。
 
 ## 环境
