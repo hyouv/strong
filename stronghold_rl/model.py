@@ -44,6 +44,11 @@ class PolicyConfig:
     n_layers: int = 3
     dim_ff: int = 256
     dropout: float = 0.0
+    loop_steps: int = 1
+    loop_mode: str = "all"
+    loop_input_inject: bool = False
+    loop_step_emb: bool = False
+    loop_norm: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -226,6 +231,14 @@ class StrongholdPolicyNet(nn.Module):
         super().__init__()
         cat = catalog if catalog is not None else get_catalog()
         cfg = config if config is not None else PolicyConfig()
+        if cfg.loop_steps < 1:
+            raise ValueError(f"loop_steps must be >= 1, got {cfg.loop_steps}")
+        if cfg.loop_mode not in ("all", "middle"):
+            raise ValueError(f"loop_mode must be 'all' or 'middle', got {cfg.loop_mode!r}")
+        if cfg.loop_steps == 1 and (cfg.loop_input_inject or cfg.loop_step_emb or cfg.loop_norm):
+            raise ValueError("loop_input_inject, loop_step_emb, and loop_norm require loop_steps > 1")
+        if cfg.loop_mode == "middle" and cfg.loop_steps > 1 and cfg.n_layers < 3:
+            raise ValueError(f"loop_mode='middle' with loop_steps > 1 requires n_layers >= 3, got {cfg.n_layers}")
         self.cfg = cfg
         self.num_entities = cat.num_entities
         self.num_items = cat.num_items
@@ -274,6 +287,24 @@ class StrongholdPolicyNet(nn.Module):
             norm_first=True,
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=cfg.n_layers, enable_nested_tensor=False)
+        if cfg.loop_steps > 1 and cfg.loop_input_inject:
+            inject_init = torch.full((cfg.loop_steps, d), 0.1, dtype=torch.float32)
+            if cfg.loop_mode == "all":
+                # Start iteration 0 as exact identity while keeping all channels trainable.
+                inject_init[0] = 0.0
+            self.loop_inject_scale: nn.Parameter | None = nn.Parameter(inject_init)
+        else:
+            self.loop_inject_scale = None
+        if cfg.loop_steps > 1 and cfg.loop_step_emb:
+            self.loop_step_emb: nn.Embedding | None = nn.Embedding(cfg.loop_steps, d)
+            nn.init.normal_(self.loop_step_emb.weight, mean=0.0, std=0.02)
+        else:
+            self.loop_step_emb = None
+        if cfg.loop_steps > 1 and cfg.loop_norm:
+            self.loop_norms: nn.ModuleList | None = nn.ModuleList([nn.LayerNorm(d) for _ in range(cfg.loop_steps)])
+        else:
+            self.loop_norms = None
+        self.active_loop_steps: int | None = None
         self.out_norm = nn.LayerNorm(d)
         self.out_drop = nn.Dropout(cfg.dropout)
 
@@ -333,7 +364,31 @@ class StrongholdPolicyNet(nn.Module):
         cont = self.cont_proj(cont_feats)
 
         x = self.in_drop(self.in_norm(seg + pos + ent + eq + band + bond + stage + direction + bond_prior + cont))
-        h = self.encoder(x, src_key_padding_mask=~valid_mask)
+        pad_mask = ~valid_mask
+        steps = self.cfg.loop_steps if self.active_loop_steps is None else self.active_loop_steps
+        if not (1 <= steps <= self.cfg.loop_steps):
+            raise ValueError(f"active_loop_steps must be in [1, {self.cfg.loop_steps}], got {steps}")
+        if self.cfg.loop_steps == 1:
+            h = self.encoder(x, src_key_padding_mask=pad_mask)
+        else:
+            x_anchor = x
+            if self.cfg.loop_mode == "middle":
+                h = self.encoder.layers[0](x, src_key_padding_mask=pad_mask)
+                core_layers = self.encoder.layers[1:-1]
+            else:
+                h = x
+                core_layers = self.encoder.layers
+            for t in range(steps):
+                if self.loop_inject_scale is not None:
+                    h = h + self.loop_inject_scale[t].view(1, 1, -1) * x_anchor
+                if self.loop_step_emb is not None:
+                    h = h + self.loop_step_emb.weight[t].view(1, 1, -1)
+                if self.loop_norms is not None:
+                    h = self.loop_norms[t](h)
+                for layer in core_layers:
+                    h = layer(h, src_key_padding_mask=pad_mask)
+            if self.cfg.loop_mode == "middle":
+                h = self.encoder.layers[-1](h, src_key_padding_mask=pad_mask)
         return self.out_drop(self.out_norm(h))
 
     @torch.no_grad()

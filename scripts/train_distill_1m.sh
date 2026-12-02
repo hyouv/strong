@@ -10,8 +10,9 @@ STUDENT_SIZE="${STUDENT_SIZE:-1m}"
 case "$STUDENT_SIZE" in
   1m) PREFIX="distill_1m" ;;
   0.1m) PREFIX="distill_0_1m" ;;
+  0.1m-loop4) PREFIX="distill_0_1m_loop4" ;;
   10k) PREFIX="distill_10k" ;;
-  *) echo 'STUDENT_SIZE must be 1m, 0.1m, or 10k' >&2; exit 2 ;;
+  *) echo 'STUDENT_SIZE must be 1m, 0.1m, 0.1m-loop4, or 10k' >&2; exit 2 ;;
 esac
 PYTHON_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
 if [[ -z "${STRONGHOLD_NODE:-}" && -x "$ROOT_DIR/.tools/node/bin/node" ]]; then

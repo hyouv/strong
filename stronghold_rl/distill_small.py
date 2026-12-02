@@ -28,12 +28,39 @@ STUDENT_CONFIG = PolicyConfig(d_model=128, n_heads=4, n_layers=3, dim_ff=368, dr
 STUDENT_PRESETS = {
     "1m": (STUDENT_CONFIG, 1_000_000),
     "0.1m": (PolicyConfig(d_model=32, n_heads=4, n_layers=2, dim_ff=64, dropout=0.0), 100_000),
+    "0.1m-loop4": (
+        PolicyConfig(
+            d_model=32,
+            n_heads=4,
+            n_layers=2,
+            dim_ff=64,
+            dropout=0.0,
+            loop_steps=4,
+            loop_mode="all",
+            loop_input_inject=True,
+            loop_step_emb=True,
+            loop_norm=True,
+        ),
+        100_000,
+    ),
     "10k": (PolicyConfig(d_model=4, n_heads=1, n_layers=2, dim_ff=56, dropout=0.0), 10_000),
 }
 
 
 def student_fraction(update: int, warmup: int, ramp: int, maximum: float) -> float:
     return maximum * min(1.0, max(0.0, (update - warmup) / ramp))
+
+
+def scheduled_lr(update: int, updates: int, lr: float, lr_end: float, warmup_updates: int = 0) -> float:
+    """Linear warmup from `lr_end` to `lr` (if enabled), followed by cosine decay to `lr_end`."""
+    if warmup_updates <= 0:
+        progress = (update - 1) / max(1, updates - 1)
+        return lr_end + 0.5 * (lr - lr_end) * (1.0 + math.cos(math.pi * progress))
+    w = min(warmup_updates, updates)
+    if update <= w:
+        return lr_end + (lr - lr_end) * (update / w)
+    progress = (update - w) / max(1, updates - w)
+    return lr_end + 0.5 * (lr - lr_end) * (1.0 + math.cos(math.pi * progress))
 
 
 def stack_transitions(episodes: list, max_transitions: int) -> dict[str, torch.Tensor]:
@@ -67,8 +94,8 @@ def label_teacher(teacher, batch, *, device, batch_size, amp_bf16):
 
 def distill_update(student, optimizer, batch, *, device, epochs, batch_size, value_coef, amp_bf16):
     student.train()
-    total_kl = total_value = 0.0
-    seen = 0
+    total_kl = total_value = total_grad_norm = 0.0
+    seen = steps = 0
     n = len(batch["a_type"])
     for _ in range(epochs):
         order = torch.randperm(n)
@@ -84,12 +111,19 @@ def distill_update(student, optimizer, batch, *, device, epochs, batch_size, val
                 raise RuntimeError("Non-finite distillation loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0, error_if_nonfinite=True)
+            gnorm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0, error_if_nonfinite=True))
             optimizer.step()
             total_kl += float(kl.detach()) * len(idx)
             total_value += float(value_loss.detach()) * len(idx)
+            total_grad_norm += gnorm
             seen += len(idx)
-    return {"kl": total_kl / seen, "value_mse": total_value / seen, "transitions": n}
+            steps += 1
+    return {
+        "kl": total_kl / seen,
+        "value_mse": total_value / seen,
+        "grad_norm": total_grad_norm / max(1, steps),
+        "transitions": n,
+    }
 
 
 def evaluate_student(pool, student, *, episodes, seed_start, device, amp_bf16):
@@ -116,7 +150,7 @@ def main(argv=None):
     ap.add_argument("--out-dir", required=True, help="New run directory; existing checkpoints are never overwritten")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--student-size", choices=tuple(STUDENT_PRESETS), default="1m",
-                    help="Student parameter budget: 1m (996,781), 0.1m (99,325), or 10k (9,889)")
+                    help="Student parameter budget: 1m (996,781), 0.1m (99,325), 0.1m-loop4 (99,837), or 10k (9,889)")
     ap.add_argument("--updates", type=int, default=400)
     ap.add_argument("--episodes-per-update", type=int, default=120)
     ap.add_argument("--workers", type=int, default=32)
@@ -126,6 +160,8 @@ def main(argv=None):
     ap.add_argument("--max-transitions", type=int, default=32768)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lr-end", type=float, default=3e-5)
+    ap.add_argument("--lr-warmup-updates", type=int, default=0,
+                    help="Linear LR warmup updates from lr_end to lr before cosine decay")
     ap.add_argument("--value-coef", type=float, default=0.1)
     ap.add_argument("--teacher-only-updates", type=int, default=20)
     ap.add_argument("--student-ramp-updates", type=int, default=180)
@@ -144,6 +180,8 @@ def main(argv=None):
         ap.error("--eval-episodes must be a multiple of 20 (balanced L1–L20)")
     if not 0 <= args.student_fraction <= 1 or args.teacher_only_updates < 0:
         ap.error("Invalid student mixing schedule")
+    if args.lr_warmup_updates < 0:
+        ap.error("--lr-warmup-updates must be non-negative")
     for key in ("lr", "lr_end", "value_coef"):
         value = getattr(args, key)
         if not math.isfinite(value) or value < 0 or (key != "value_coef" and value == 0):
@@ -221,8 +259,7 @@ def main(argv=None):
             batch = stack_transitions(episodes, args.max_transitions)
             del episodes, collected
             label_teacher(teacher, batch, device=device, batch_size=args.teacher_batch_size, amp_bf16=args.amp_bf16)
-            progress = (update - 1) / max(1, args.updates - 1)
-            lr = args.lr_end + 0.5 * (args.lr - args.lr_end) * (1 + math.cos(math.pi * progress))
+            lr = scheduled_lr(update, args.updates, args.lr, args.lr_end, args.lr_warmup_updates)
             for group in optimizer.param_groups:
                 group["lr"] = lr
             stats = distill_update(student, optimizer, batch, device=device, epochs=args.epochs,
@@ -233,13 +270,15 @@ def main(argv=None):
             record = {**extra, "lr": lr, "student_episode_fraction": student_n / args.episodes_per_update,
                       "rollouts": rollout_stats, "elapsed_sec": round(time.monotonic() - started, 2)}
             print(f"[DISTILL {update}/{args.updates}] KL={stats['kl']:.5f} value_mse={stats['value_mse']:.5f} "
-                  f"transitions={stats['transitions']} student_eps={student_n}/{args.episodes_per_update} lr={lr:.2e}", flush=True)
+                  f"gnorm={stats['grad_norm']:.2f} transitions={stats['transitions']} "
+                  f"student_eps={student_n}/{args.episodes_per_update} lr={lr:.2e}", flush=True)
             if update % args.eval_every == 0 or update == args.updates:
                 ev = evaluate_student(pool, student, episodes=args.eval_episodes, seed_start=args.eval_seed_start,
                                       device=device, amp_bf16=args.amp_bf16)
                 extra["eval"] = record["eval"] = ev
                 print(f"[EVAL@{update}] student T=0 all={ev['win_rate']:.2%} n={ev['episodes']} "
-                      f"abyss={ev['abyss_win_rate']:.2%} n={ev['abyss_episodes']}", flush=True)
+                      f"abyss={ev['abyss_win_rate']:.2%} n={ev['abyss_episodes']} "
+                      f"hid={ev.get('hidden_clear_rate', 0.0):.2%} fr={ev.get('forced_readies', 0)}", flush=True)
                 score = (ev["abyss_win_rate"], ev["win_rate"])
                 if score > best_score:
                     best_score = score
