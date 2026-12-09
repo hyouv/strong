@@ -48,6 +48,7 @@ from .catalog import (
     GameCatalog,
     get_catalog,
 )
+from .geometry import get_range_geometry
 
 # ---- Token layout constants ------------------------------------------------
 POLICY_CLS_IDX = 0
@@ -111,8 +112,72 @@ CAT_STAGE = 10
 CAT_DIR = 11
 NUM_CAT_FIELDS = 12
 
-# Per-token continuous features
-CONT_DIM = 28
+# Per-token continuous features (28 base + 8 board growth/tags, range geometry & shared-pool context)
+CONT_DIM = 36
+_SOLO_POOL_COPIES = (12, 12, 14, 18, 16, 8, 5)
+_COOP_POOL_COPIES = (24, 24, 28, 36, 32, 16, 10)
+
+
+def compute_team_pool_context(
+    frame: Mapping[str, Any],
+    catalog: GameCatalog,
+    *,
+    for_seat: int | None = None,
+) -> dict[str, Any] | None:
+    """Summarize teammates' public pool consumption, reserved core bonds, and team layers."""
+    team = frame.get("team")
+    if not team:
+        return None
+    seat = int(frame.get("seat", 0)) if for_seat is None else int(for_seat)
+    chess_meta = catalog.chess_meta
+    bond_to_idx = catalog.bond_to_idx
+    core_mask = catalog.core_bond_mask
+    mate_base_copies: dict[int, int] = {}
+    mate_bond_max_cnt: dict[int, int] = {}
+    mate_core_reserved: set[int] = set()
+    team_total_layers = 0
+
+    for entry in team:
+        s = int(entry.get("seat", -1))
+        own_s = entry.get("own") or {}
+        for b in own_s.get("bonds") or ():
+            bi = bond_to_idx.get(b.get("bondId"))
+            if bi is None:
+                continue
+            layers = int(b.get("layers") or 0)
+            if b.get("active") and layers > 0:
+                team_total_layers += layers
+            if s != seat:
+                cnt = int(b.get("count") or 0)
+                if cnt > mate_bond_max_cnt.get(bi, 0):
+                    mate_bond_max_cnt[bi] = cnt
+                if core_mask[bi] and (b.get("active") or cnt >= 3):
+                    mate_core_reserved.add(bi)
+        if s == seat:
+            continue
+        for area_key in ("board", "hand"):
+            for p in own_s.get(area_key) or ():
+                if not p or p.get("kind") != "chess":
+                    continue
+                cm = chess_meta.get(p.get("id"))
+                if not cm:
+                    continue
+                used = cm.upgrade_num if p.get("golden") else int(p.get("count") or 1)
+                mate_base_copies[cm.base_idx] = mate_base_copies.get(cm.base_idx, 0) + used
+
+    pub = frame.get("pub") or {}
+    team_lp = pub.get("teamLp")
+    if team_lp is None:
+        team_lp = sum(max(0.0, float(p.get("lp") or 0.0)) for p in (pub.get("players") or ()))
+    is_solo = str(pub.get("modeId") or "").startswith("mode_single")
+    return {
+        "mate_base_copies": mate_base_copies,
+        "mate_bond_max_cnt": mate_bond_max_cnt,
+        "mate_core_reserved": mate_core_reserved,
+        "team_total_layers": team_total_layers,
+        "team_lp": float(team_lp),
+        "pool_copies": _SOLO_POOL_COPIES if is_solo else _COOP_POOL_COPIES,
+    }
 
 # ---- Autoregressive action types -------------------------------------------
 ACTION_TYPES: tuple[str, ...] = (
@@ -280,6 +345,7 @@ class ActionMaskSpec:
     tgt_keys: dict[tuple[int, int], list[int]]
     opt_bits: dict[tuple[int, int, int], int]
     num_bands: int
+    token_count: int = NUM_TOKENS
 
 
 @dataclass(slots=True)
@@ -337,6 +403,7 @@ class ActionTree:
     num_bands: int
     opt_bits: dict[tuple[int, int, int], int] | None = None
     _type_mask_bytes: bytes | None = None
+    token_count: int = NUM_TOKENS
 
     def to_mask_spec(self) -> ActionMaskSpec:
         """Convert to a compact pure-Python mask spec for multiprocess actor IPC."""
@@ -360,13 +427,14 @@ class ActionTree:
             tgt_keys=self.tgt_keys,
             opt_bits=ob,
             num_bands=self.num_bands,
+            token_count=self.token_count,
         )
 
     def src_mask(self, a_type: int) -> torch.Tensor | None:
         srcs = self.src_keys.get(a_type)
         if not srcs:
             return None
-        size = self.num_bands if a_type == TYPE_BAND else NUM_TOKENS
+        size = self.num_bands if a_type == TYPE_BAND else self.token_count
         mask = torch.zeros(size, dtype=torch.bool)
         mask[srcs] = True
         return mask
@@ -375,7 +443,7 @@ class ActionTree:
         tgts = self.tgt_keys.get((a_type, src))
         if not tgts:
             return None
-        mask = torch.zeros(NUM_TOKENS, dtype=torch.bool)
+        mask = torch.zeros(self.token_count, dtype=torch.bool)
         mask[tgts] = True
         return mask
 
@@ -837,8 +905,9 @@ def _fill_features_numpy(
     cont_np: np.ndarray,
     valid_np: np.ndarray,
     prep_steps: int,
+    team_ctx: Mapping[str, Any] | None = None,
 ) -> tuple[dict[int, int], dict[int, list[int]]]:
-    """Populate `(cat_np [114,8] int32, cont_np [114,28] float32, valid_np [114] bool)` in place."""
+    """Populate `(cat_np [N,12] int32, cont_np [N,CONT_DIM] float32, valid_np [N] bool)` in place."""
     pub = frame["pub"]
     own = frame["own"]
     phase = frame["phase"]
@@ -858,9 +927,13 @@ def _fill_features_numpy(
 
     # Fast copy of precomputed static stage/board/slot/bond template
     cat_base, cont_base, valid_base = _get_stage_template(cat, stage_id, is_boss)
-    np.copyto(cat_np, cat_base)
-    np.copyto(cont_np, cont_base)
-    np.copyto(valid_np, valid_base)
+    np.copyto(cat_np[:NUM_TOKENS], cat_base)
+    np.copyto(cont_np[:NUM_TOKENS], cont_base)
+    np.copyto(valid_np[:NUM_TOKENS], valid_base)
+    if len(cat_np) > NUM_TOKENS:
+        cat_np[NUM_TOKENS:].fill(0)
+        cont_np[NUM_TOKENS:].fill(0.0)
+        valid_np[NUM_TOKENS:].fill(False)
 
     log1p = math.log1p
     chess_meta = cat.chess_meta
@@ -871,6 +944,8 @@ def _fill_features_numpy(
     token_pos_class = cat.token_pos_class
     dir_to_idx = DIR_TO_IDX
     spatial_grid = cat.stage_spatial(stage_id, is_boss=is_boss)
+    geom_tables = get_range_geometry(cat)
+    stage_idx = cat.stage_to_idx.get(stage_id, 0)
     atk_scale, hp_scale, spd_scale = cat.enemy_scale(mode_id, max(1, rnd))
 
     stats_by_uid: dict[int, Mapping[str, Any]] = {}
@@ -882,7 +957,11 @@ def _fill_features_numpy(
                 if uid is not None:
                     stats_by_uid[int(uid)] = u
 
+    if team_ctx is None and "team" in frame:
+        team_ctx = compute_team_pool_context(frame, cat)
+
     owned_base_counts: dict[int, int] = {}
+    own_pool_counts: dict[int, int] = {}
     owned_item_counts: dict[int, int] = {}
     board_base_indices: set[int] = set()
     board_uids: set[int] = set()
@@ -901,8 +980,11 @@ def _fill_features_numpy(
                 cm = chess_meta.get(p.get("id"))
                 if cm:
                     board_base_indices.add(cm.base_idx)
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (
+                        cm.upgrade_num if p.get("golden") else int(p.get("count") or 1)
+                    )
                     if not p.get("golden"):
-                        bi = cm.base_idx
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -929,10 +1011,13 @@ def _fill_features_numpy(
                         ei = im.entity_idx
                         owned_item_counts[ei] = owned_item_counts.get(ei, 0) + 1
             elif kind == "chess":
-                if not p.get("golden"):
-                    cm = chess_meta.get(p.get("id"))
-                    if cm:
-                        bi = cm.base_idx
+                cm = chess_meta.get(p.get("id"))
+                if cm:
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (
+                        cm.upgrade_num if p.get("golden") else int(p.get("count") or 1)
+                    )
+                    if not p.get("golden"):
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -953,10 +1038,13 @@ def _fill_features_numpy(
                         ei = im.entity_idx
                         owned_item_counts[ei] = owned_item_counts.get(ei, 0) + 1
             elif kind == "chess":
-                if not p.get("golden"):
-                    cm = chess_meta.get(p.get("id"))
-                    if cm:
-                        bi = cm.base_idx
+                cm = chess_meta.get(p.get("id"))
+                if cm:
+                    bi = cm.base_idx
+                    own_pool_counts[bi] = own_pool_counts.get(bi, 0) + (
+                        cm.upgrade_num if p.get("golden") else int(p.get("count") or 1)
+                    )
+                    if not p.get("golden"):
                         owned_base_counts[bi] = owned_base_counts.get(bi, 0) + 1
                 for eq_it in p.get("items") or ():
                     im = item_meta.get(eq_it.get("id"))
@@ -1018,6 +1106,14 @@ def _fill_features_numpy(
             elif is_act and next_delta == 0 and cnt >= ths[-1]:
                 f[11] = 1.0
         bond_next_delta[bi] = next_delta
+    if team_ctx is not None:
+        mate_bond_max = team_ctx["mate_bond_max_cnt"]
+        mate_reserved = team_ctx["mate_core_reserved"]
+        for bi, mcnt in mate_bond_max.items():
+            if mcnt > 0:
+                cont_np[BOND_OFFSET + bi, 12] = min(8.0, float(mcnt)) / 8.0
+        for bi in mate_reserved:
+            cont_np[BOND_OFFSET + bi, 13] = 1.0
 
     # ---- [2] MATCH_STAGE token ---------------------------------------------
     phase_idx = PHASE_TO_IDX.get(phase, 0)
@@ -1056,6 +1152,12 @@ def _fill_features_numpy(
     ms[26] = hp_scale / 4.0
     if leaks_val > 0:
         ms[27] = log1p(leaks_val) / 4.0
+    if team_ctx is not None:
+        tl = float(team_ctx["team_total_layers"])
+        if tl > 0.0:
+            ms[28] = (2400.0 if tl > 2400.0 else tl) / 1200.0
+        if has_hidden_round and tl >= 1200.0 and team_ctx["team_lp"] > 1.0:
+            ms[29] = 1.0
 
     # ---- [3] BOSS token ----------------------------------------------------
     hidden_boss_id = pub.get("hiddenBossId")
@@ -1310,37 +1412,58 @@ def _fill_features_numpy(
                 rlen = len(st.get("range") or ())
             f[17] = float(rlen) / 20.0
 
-        # Non-board pieces (HAND/TEMP) have free cols [19..27]; BOARD uses [18..27] for spatial terrain!
-        if not on_board:
-            prog = p.get("progress")
-            if isinstance(prog, Mapping):
-                tot = max(1, int(prog.get("total") or 1))
-                f[19] = float(prog.get("current") or 0) / float(tot)
-            elif items:
-                best_pr = 0.0
-                for it in items:
-                    ipr = it.get("progress")
-                    if isinstance(ipr, Mapping):
-                        pr = float(ipr.get("current") or 0) / float(max(1, int(ipr.get("total") or 1)))
-                        if pr > best_pr:
-                            best_pr = pr
-                if best_pr > 0.0:
-                    f[19] = best_pr
-            stag = p.get("showTag")
-            if isinstance(stag, Sequence) and not isinstance(stag, (str, bytes)) and len(stag) > 0:
-                sv = float(stag[0] or 0)
-                if sv > 0.0:
-                    f[20] = log1p(sv) / 4.0
-            gtags = p.get("garrisonTags")
-            if isinstance(gtags, Mapping) and gtags:
-                gsum = 0.0
-                for vals in gtags.values():
-                    if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) > 0:
-                        v0 = float(vals[0] or 0)
-                        if v0 > 0.0:
-                            gsum += v0
-                if gsum > 0.0:
-                    f[21] = log1p(gsum) / 5.0
+        # Growth/stacking progress, showTag, garrisonTags preserved on ALL pieces (board/hand/temp) in cols [28..30].
+        prog_val = 0.0
+        prog = p.get("progress")
+        if isinstance(prog, Mapping):
+            tot = max(1, int(prog.get("total") or 1))
+            prog_val = float(prog.get("current") or 0) / float(tot)
+        elif items:
+            best_pr = 0.0
+            for it in items:
+                ipr = it.get("progress")
+                if isinstance(ipr, Mapping):
+                    pr = float(ipr.get("current") or 0) / float(max(1, int(ipr.get("total") or 1)))
+                    if pr > best_pr:
+                        best_pr = pr
+            prog_val = best_pr
+        if prog_val > 0.0:
+            f[28] = prog_val
+
+        show_val = 0.0
+        stag = p.get("showTag")
+        if isinstance(stag, Sequence) and not isinstance(stag, (str, bytes)) and len(stag) > 0:
+            sv = float(stag[0] or 0)
+            if sv > 0.0:
+                show_val = log1p(sv) / 4.0
+                f[29] = show_val
+
+        garrison_val = 0.0
+        gtags = p.get("garrisonTags")
+        if isinstance(gtags, Mapping) and gtags:
+            gsum = 0.0
+            for vals in gtags.values():
+                if isinstance(vals, Sequence) and not isinstance(vals, (str, bytes)) and len(vals) > 0:
+                    v0 = float(vals[0] or 0)
+                    if v0 > 0.0:
+                        gsum += v0
+            if gsum > 0.0:
+                garrison_val = log1p(gsum) / 5.0
+                f[30] = garrison_val
+
+        if on_board:
+            cell = tok_idx - BOARD_OFFSET
+            if 0 <= cell < BOARD_TILES:
+                d_idx = dir_to_idx.get(p.get("dir", "RIGHT"), 0)
+                gf = geom_tables.tile_features(stage_idx, is_boss, int(cat_np[tok_idx, CAT_ENTITY]), cell, d_idx)
+                f[31:36] = gf[:5]
+        else:
+            if prog_val > 0.0:
+                f[19] = prog_val
+            if show_val > 0.0:
+                f[20] = show_val
+            if garrison_val > 0.0:
+                f[21] = garrison_val
             if im is not None:
                 if im.give_bond_idx >= 0 or im.can_give_bond:
                     f[22] = 1.0
@@ -1351,6 +1474,14 @@ def _fill_features_numpy(
                     if bond_next_delta.get(bi, 0) == 1:
                         f[23] = 1.0
                         break
+            if cm is not None and team_ctx is not None:
+                pool_copies = team_ctx["pool_copies"]
+                tier_idx = max(1, min(len(pool_copies) - 1, cm.tier))
+                pool_total = pool_copies[tier_idx]
+                mate_cnt = team_ctx["mate_base_copies"].get(cm.base_idx, 0)
+                own_used = own_pool_counts.get(cm.base_idx, 0)
+                f[24] = (12.0 if mate_cnt > 12 else float(mate_cnt)) / 9.0
+                f[25] = max(0.0, float(pool_total - own_used - mate_cnt)) / float(pool_total)
 
     # ---- [12..47] BOARD pieces (terrain already copied from stage template) -
     board_melee = 0
@@ -1408,6 +1539,16 @@ def _fill_features_numpy(
     for i, p in enumerate(temp_list[:5]):
         if p is not None:
             _fill_piece(TEMP_OFFSET + i, p, on_board=False)
+    for i, p in enumerate(temp_list[5:]):
+        idx = NUM_TOKENS + i
+        if idx >= len(cat_np):
+            break
+        cat_np[idx, CAT_SEG] = SEG_TEMP
+        valid_np[idx] = True
+        cont_np[idx, 18] = float(i + 5) / 32.0
+        cont_np[idx, 27] = 1.0
+        if p is not None:
+            _fill_piece(idx, p, on_board=False)
 
     # ---- [63..68] SHOP_SLOTS (6) & [69..71] REWARD_SLOTS (3) ---------------
     def _fill_offer_synergy(f: np.ndarray, kind: str | None, sid: str | None) -> None:
@@ -1436,6 +1577,16 @@ def _fill_features_numpy(
                     f[15] = float(cm.block_cnt) / 4.0
                 if cm.is_arts:
                     f[16] = 1.0
+                if team_ctx is not None:
+                    pool_copies = team_ctx["pool_copies"]
+                    tier_idx = max(1, min(len(pool_copies) - 1, cm.tier))
+                    pool_total = pool_copies[tier_idx]
+                    mate_cnt = team_ctx["mate_base_copies"].get(cm.base_idx, 0)
+                    own_used = own_pool_counts.get(cm.base_idx, 0)
+                    f[20] = (12.0 if mate_cnt > 12 else float(mate_cnt)) / 9.0
+                    f[21] = max(0.0, float(pool_total - own_used - mate_cnt)) / float(pool_total)
+                    if any(bi in team_ctx["mate_core_reserved"] for bi in cm.bond_indices):
+                        f[22] = 1.0
         elif kind == "item":
             f[2] = 1.0
             im = item_meta.get(sid)
@@ -1695,9 +1846,12 @@ def encode_frame_into(
     valid_out: np.ndarray,
     *,
     prep_steps: int = 0,
+    team_ctx: Mapping[str, Any] | None = None,
 ) -> FastActionDecoder:
     """Zero-tensor hot path for multiprocess actor workers: fills SharedMemory NumPy buffers directly."""
-    uid_to_token, uid_to_items = _fill_features_numpy(frame, catalog, cat_out, cont_out, valid_out, prep_steps)
+    uid_to_token, uid_to_items = _fill_features_numpy(
+        frame, catalog, cat_out, cont_out, valid_out, prep_steps, team_ctx=team_ctx
+    )
     cactions = frame.get("cactions")
     if cactions is not None:
         tm_bytes, type_to_key, src_keys, src_to_key, tgt_keys, tgt_to_key, opt_bits, opt_to_key, _ = (
@@ -1713,6 +1867,7 @@ def encode_frame_into(
         tgt_keys=tgt_keys,
         opt_bits=opt_bits,
         num_bands=catalog.num_bands,
+        token_count=int(cat_out.shape[0]),
     )
     return FastActionDecoder(
         mask_spec=spec,
@@ -1728,14 +1883,18 @@ def encode_frame(
     catalog: GameCatalog | None = None,
     *,
     prep_steps: int = 0,
+    team_ctx: Mapping[str, Any] | None = None,
 ) -> EncodedFrame:
-    """Convert one simulator decision frame into 114 semantic tokens + exact hierarchical masks."""
+    """Convert one simulator decision frame into semantic tokens + exact hierarchical masks."""
     cat = catalog if catalog is not None else get_catalog()
-    cat_np = np.empty((NUM_TOKENS, NUM_CAT_FIELDS), dtype=np.int32)
-    cont_np = np.empty((NUM_TOKENS, CONT_DIM), dtype=np.float32)
-    valid_np = np.empty(NUM_TOKENS, dtype=np.bool_)
+    token_count = NUM_TOKENS + max(0, len(frame.get("own", {}).get("temp") or []) - 5)
+    cat_np = np.empty((token_count, NUM_CAT_FIELDS), dtype=np.int32)
+    cont_np = np.empty((token_count, CONT_DIM), dtype=np.float32)
+    valid_np = np.empty(token_count, dtype=np.bool_)
 
-    uid_to_token, uid_to_items = _fill_features_numpy(frame, cat, cat_np, cont_np, valid_np, prep_steps)
+    uid_to_token, uid_to_items = _fill_features_numpy(
+        frame, cat, cat_np, cont_np, valid_np, prep_steps, team_ctx=team_ctx
+    )
 
     cactions = frame.get("cactions")
     if cactions is not None:
@@ -1762,6 +1921,7 @@ def encode_frame(
         num_bands=cat.num_bands,
         opt_bits=opt_bits,
         _type_mask_bytes=tm_bytes,
+        token_count=token_count,
     )
     return EncodedFrame(
         cat_ids=torch.from_numpy(cat_np.astype(np.int64)),

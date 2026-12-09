@@ -798,7 +798,7 @@ def test_zero_arch_observation_features_and_shape_invariance() -> None:
     cat = get_catalog()
     assert NUM_TOKENS == 121
     assert NUM_CAT_FIELDS == 12
-    assert CONT_DIM == 28
+    assert CONT_DIM == 36
     assert NUM_SUB_OPTS == 6
 
     # 0. All 10 main maps (m01..m06, m09..m12) must exclude cross-field 联防 / right-half boss routes
