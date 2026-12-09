@@ -200,7 +200,11 @@ class SmallTeamEncoder(nn.Module):
     def seed_from_actor(self, actor: StrongholdPolicyNet) -> None:
         """Carry over entity/equipment/bond semantics from a solo backbone via orthogonal projection."""
         gen = torch.Generator().manual_seed(20261201)
-        projection = torch.linalg.qr(torch.randn(actor.cfg.d_model, self.width, generator=gen), mode="reduced").Q
+        d_in = actor.cfg.d_model
+        if d_in >= self.width:
+            projection = torch.linalg.qr(torch.randn(d_in, self.width, generator=gen), mode="reduced").Q
+        else:
+            projection = torch.linalg.qr(torch.randn(self.width, d_in, generator=gen), mode="reduced").Q.T
         tables = [actor.seg_emb.weight, actor.entity_emb.weight + actor.bond_prior_proj(actor.entity_bond_table)]
         tables += [actor.equip_emb.weight + actor.equip_slot_emb.weight[j] for j in range(6)]
         tables += [actor.band_emb.weight, actor.bond_emb.weight, actor.stage_emb.weight, actor.dir_emb.weight]

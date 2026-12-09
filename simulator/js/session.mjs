@@ -466,8 +466,12 @@ export class RoomSession {
       const outOwn = this.compact ? compactOwn(own) : own;
       if (this.teamObs) {
         outPub.players = pub.players;
-        outPub.bossPairs = pub.bossPairs;
-        outPub.teamLp = pub.teamLp;
+        outPub.bossPairs = pub.bossPairs ?? [];
+        outPub.teamLp =
+          pub.teamLp ??
+          (Array.isArray(pub.players)
+            ? pub.players.reduce((acc, p) => acc + Math.max(0, Number(p?.lp || 0)), 0)
+            : 0);
         outPub.draft = pub.draft
           ? {
               order: pub.draft.order,
