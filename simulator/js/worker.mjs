@@ -30,9 +30,9 @@ try {
         reply = session.step(q);
         reply.policy_version = session.policyVersion;
       } else if (q.op === 'examples') {
-        reply = writeExamples(q.directory, q.modeId, q.seed, 0, q.turn_order);
+        reply = writeExamples(q.directory, q.modeId, q.seed, 0, q.turn_order, !!q.team_obs);
       } else if (q.op === 'examples_memory') {
-        reply = writeExamples(null, q.modeId, q.seed, q.memory_limit, q.turn_order);
+        reply = writeExamples(null, q.modeId, q.seed, q.memory_limit, q.turn_order, !!q.team_obs);
       } else if (q.op === 'hello') {
         reply = session.hello();
       } else {

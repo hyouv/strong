@@ -690,4 +690,4 @@ export class RoomSession {
   }
 }
 
-export { compactOwn, compactPub, compactDetail, fullOwn };
+export { compactOwn, compactPub, compactDetail, compactTeamDetail, fullOwn };

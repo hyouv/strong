@@ -11,6 +11,7 @@ import { VirtualScheduler } from '../engine/server/match/scheduler.js';
 import { botPrepBeginSteps, botPrepEndSteps, botPickBand, botPickCard } from '../engine/server/match/bot.js';
 import { botPickBondGroup } from '../engine/server/match/botBondGroups.js';
 import { actionsFor } from './candidates.mjs';
+import { compactPub, compactOwn, compactDetail, compactTeamDetail, fullOwn } from './session.mjs';
 
 const methods = {
   buy: (slot) => ({ t: 'g.buy', slot }),
@@ -56,12 +57,20 @@ function prepareRound(match, seats, turnOrder) {
   }
 }
 
-export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrder = 'serial') {
+export function writeExamples(
+  directory,
+  modeId,
+  seed,
+  memoryLimit = 0,
+  turnOrder = 'serial',
+  teamObs = false
+) {
   if (!['serial', 'interleaved'].includes(turnOrder)) throw Error('Unknown teacher turn order');
   if (!ALL_MODES.includes(modeId) || !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) {
     throw Error('Invalid demonstration request');
   }
   const solo = isSoloMode(modeId);
+  const useTeamObs = !solo && !!teamObs;
   const seatCount = solo ? 1 : 4;
   const inMemory = directory === null;
   if (inMemory && (!Number.isSafeInteger(memoryLimit) || memoryLimit <= 0)) {
@@ -141,19 +150,65 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
     busy = true;
     try {
       const pub = match.publicView();
-      const own = ps.privateView();
+      const own = useTeamObs ? fullOwn(ps) : ps.privateView();
       const phase = match.phase;
       const actions = actionsFor(match, ps, pub, own);
       detail = null;
       if (phase === 'PREP' || phase === 'SP_DRAFT') match.unitStats(ps, transaction);
       const index = actions.findIndex((a) => a.t === action.t && isDeepStrictEqual(a, action));
+      let frame;
+      if (useTeamObs) {
+        const outPub = compactPub(pub);
+        outPub.players = pub.players;
+        outPub.bossPairs = pub.bossPairs ?? [];
+        outPub.teamLp =
+          pub.teamLp ??
+          (Array.isArray(pub.players)
+            ? pub.players.reduce((acc, p) => acc + Math.max(0, Number(p?.lp || 0)), 0)
+            : 0);
+        outPub.draft = pub.draft
+          ? {
+              order: pub.draft.order,
+              turn: pub.draft.turn,
+              picks: pub.draft.picks,
+              skipsLeft: pub.draft.skipsLeft,
+            }
+          : null;
+        if (pub.sp && outPub.sp) {
+          Object.assign(outPub.sp, {
+            order: pub.sp.order,
+            turn: pub.sp.turn,
+            picks: pub.sp.picks,
+          });
+        }
+        const outOwn = compactOwn(own);
+        const outDetail = compactDetail(detail);
+        const team = match.order.map((p) => ({
+          seat: p.seat,
+          own: p.seat === ps.seat ? outOwn : compactOwn(fullOwn(p)),
+          detail: p.seat === ps.seat ? outDetail || compactTeamDetail(match, p, phase) : compactTeamDetail(match, p, phase),
+        }));
+        const teamMeta = match.order.map((p) => ({
+          seat: p.seat,
+          ready: !!p.ready,
+          bossMate: match.bossMateView(p),
+        }));
+        frame = {
+          pub: outPub,
+          own: outOwn,
+          phase,
+          seat: ps.seat,
+          actions,
+          detail: outDetail,
+          team,
+          teamMeta,
+          decision_id: transaction,
+        };
+      } else {
+        frame = { pub, own, phase, seat: ps.seat, actions, detail, decision_id: transaction };
+      }
       // Serialize the pre-action snapshot directly instead of structuredClone + stringify.
-      const serialized =
-        JSON.stringify({
-          frame: { pub, own, phase, seat: ps.seat, actions, detail, decision_id: transaction },
-          action,
-          index,
-        }) + '\n';
+      const serialized = JSON.stringify({ frame, action, index }) + '\n';
       const result = doAction();
       if (result?.ok) {
         writeRaw(serialized);
@@ -258,16 +313,24 @@ export function writeExamples(directory, modeId, seed, memoryLimit = 0, turnOrde
     ) {
       throw Error('Invalid expert match: ' + JSON.stringify(errors));
     }
+    let bossDmgRatio = 0;
+    if (summary.victory) {
+      bossDmgRatio = 1;
+    } else if (match.round >= match.gd.bossRound && match.bossPool && match.bossPool.maxHp > 0) {
+      bossDmgRatio = Math.max(0, Math.min(1, 1 - match.bossPool.hp / match.bossPool.maxHp));
+    }
     const result = {
       terminal: true,
       round: match.round,
       roundsPassed: summary.roundsPassed,
       lastRound: match.gd.lastRound,
       victory: !!summary.victory,
+      bossDmgRatio,
       modeId,
       seed,
       fields,
       recorded: transaction,
+      ...(useTeamObs ? { teamObs: true } : {}),
       ...provenance,
     };
     write(result);

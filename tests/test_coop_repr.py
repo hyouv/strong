@@ -344,3 +344,76 @@ def test_coop_ppo_two_hot_aux_and_win_replay(tmp_path: Path):
     rstats = replay_update(model, opt, buf2, batch_size=4, minibatch_size=4, steps=1, coef=0.25, aux_coef=0.25, device="cpu")
     assert rstats["replay_steps"] == 1.0
     assert rstats["replay_loss"] > 0.0
+
+
+def test_coop_bc_and_ppo_cli_smoke(tmp_path: Path):
+    from stronghold_rl import coop_train
+
+    bc_ckpt = tmp_path / "coop_bc.pt"
+    ppo_dir = tmp_path / "coop_ppo"
+
+    coop_train.main(
+        [
+            "bc",
+            "--modes",
+            "normal",
+            "--episodes",
+            "1",
+            "--workers",
+            "1",
+            "--d-model",
+            "64",
+            "--n-layers",
+            "2",
+            "--n-heads",
+            "4",
+            "--dim-ff",
+            "128",
+            "--epochs",
+            "1",
+            "--batch-size",
+            "32",
+            "--eval-episodes",
+            "0",
+            "--device",
+            "cpu",
+            "--out",
+            str(bc_ckpt),
+        ]
+    )
+    assert bc_ckpt.is_file()
+
+    coop_train.main(
+        [
+            "ppo",
+            "--init-ckpt",
+            str(bc_ckpt),
+            "--modes",
+            "normal",
+            "--updates",
+            "1",
+            "--episodes-per-update",
+            "1",
+            "--workers",
+            "1",
+            "--critic-warmup",
+            "0",
+            "--ppo-epochs",
+            "1",
+            "--minibatch-size",
+            "32",
+            "--max-prep-steps",
+            "12",
+            "--eval-every",
+            "1",
+            "--eval-episodes",
+            "1",
+            "--device",
+            "cpu",
+            "--out-dir",
+            str(ppo_dir),
+        ]
+    )
+    assert (ppo_dir / "last.pt").is_file()
+    assert (ppo_dir / "best.pt").is_file()
+    assert (ppo_dir / "metrics.jsonl").is_file()

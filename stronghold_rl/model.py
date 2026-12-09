@@ -522,7 +522,7 @@ class StrongholdPolicyNet(nn.Module):
             # ---- Step 3: Target Pointer ------------------------------------
             if any_tgt:
                 safe_src = torch.tensor(
-                    [s if 0 <= s < NUM_TOKENS else 0 for s in a_src_list],
+                    [s if 0 <= s < N else 0 for s in a_src_list],
                     dtype=torch.long,
                     device=device,
                 )
@@ -568,7 +568,7 @@ class StrongholdPolicyNet(nn.Module):
                 # ---- Step 4: Sub-option (Direction / Replace Slot) ---------
                 if any_opt:
                     safe_tgt = torch.tensor(
-                        [t if 0 <= t < NUM_TOKENS else 0 for t in a_tgt_list],
+                        [t if 0 <= t < N else 0 for t in a_tgt_list],
                         dtype=torch.long,
                         device=device,
                     )

@@ -213,26 +213,29 @@ class RoomClient:
         directory: str | Path | None = None,
         memory_limit: int = 64 * 1024 * 1024,
         turn_order: str = "serial",
+        team_obs: bool = False,
     ) -> dict[str, Any]:
         if directory is None:
-            return self.request(
-                {
-                    "op": "examples_memory",
-                    "modeId": mode_id,
-                    "seed": seed,
-                    "memory_limit": memory_limit,
-                    "turn_order": turn_order,
-                }
-            )
-        return self.request(
-            {
-                "op": "examples",
-                "directory": str(Path(directory).resolve()),
+            req: dict[str, Any] = {
+                "op": "examples_memory",
                 "modeId": mode_id,
                 "seed": seed,
+                "memory_limit": memory_limit,
                 "turn_order": turn_order,
             }
-        )
+            if team_obs:
+                req["team_obs"] = True
+            return self.request(req)
+        req = {
+            "op": "examples",
+            "directory": str(Path(directory).resolve()),
+            "modeId": mode_id,
+            "seed": seed,
+            "turn_order": turn_order,
+        }
+        if team_obs:
+            req["team_obs"] = True
+        return self.request(req)
 
     def close(self) -> None:
         if self._closed:
