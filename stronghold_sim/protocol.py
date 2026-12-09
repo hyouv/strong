@@ -86,6 +86,34 @@ def parse_solo_modes(spec: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
+COOP_MODE_ALIASES: dict[str, tuple[str, ...]] = {
+    "funny": ("mode_multi_funny",),
+    "normal": ("mode_multi_normal",),
+    "hard": ("mode_multi_hard",),
+    "abyss": ("mode_multi_abyss",),
+    "all": COOP_MODES,
+    "coop": ("mode_multi_normal", "mode_multi_hard", "mode_multi_abyss"),
+}
+
+
+def parse_coop_modes(spec: str) -> tuple[str, ...]:
+    """Parse a coop mode alias ('normal', 'hard', 'abyss', 'coop', 'all') or comma list."""
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("Empty coop mode specification")
+    if raw in COOP_MODE_ALIASES:
+        return COOP_MODE_ALIASES[raw]
+    out: list[str] = []
+    for token in (p.strip() for p in raw.split(",") if p.strip()):
+        if token in COOP_MODE_ALIASES:
+            out.extend(COOP_MODE_ALIASES[token])
+        elif token in COOP_MODES:
+            out.append(token)
+        else:
+            raise ValueError(f"Unsupported coop mode token: {token!r}")
+    return tuple(dict.fromkeys(out))
+
+
 def load_regulation_config(config_path: Path | None = None) -> dict[str, Any]:
     path = Path(config_path) if config_path is not None else CONFIG_PATH
     return json.loads(path.read_text(encoding="utf-8"))

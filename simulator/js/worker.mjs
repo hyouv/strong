@@ -17,7 +17,14 @@ try {
 
       let reply = null;
       if (q.op === 'reset') {
-        reply = session.reset(q.seed, q.modeId, q.policy_version, !!q.compact, q.bossId ?? null);
+        reply = session.reset(
+          q.seed,
+          q.modeId,
+          q.policy_version,
+          !!q.compact,
+          q.bossId ?? null,
+          !!q.team_obs
+        );
         reply.policy_version = session.policyVersion;
       } else if (q.op === 'step') {
         reply = session.step(q);

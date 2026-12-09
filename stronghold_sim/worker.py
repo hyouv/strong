@@ -177,6 +177,7 @@ class RoomClient:
         *,
         compact: bool = False,
         boss_id: str | None = None,
+        team_obs: bool = False,
     ) -> dict[str, Any]:
         req: dict[str, Any] = {"op": "reset", "seed": seed, "modeId": mode_id}
         if policy_version is not None:
@@ -185,6 +186,8 @@ class RoomClient:
             req["compact"] = True
         if boss_id:
             req["bossId"] = boss_id
+        if team_obs:
+            req["team_obs"] = True
         return self.request(req)
 
     def step(

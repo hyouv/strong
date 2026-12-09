@@ -167,6 +167,40 @@ function compactOwn(own) {
   };
 }
 
+function fullOwn(ps) {
+  return { ...ps.privateView(), temp: ps.temp.map((p) => (p ? ps.pieceView(p) : null)) };
+}
+
+const LOCAL_PREP_ACTIONS = new Set([
+  'g.buy',
+  'g.sell',
+  'g.refresh',
+  'g.freeze',
+  'g.levelUp',
+  'g.equip',
+  'g.destroy',
+  'g.move',
+]);
+
+function compactTeamDetail(match, ps, phase) {
+  if (phase !== 'PREP' && phase !== 'SP_DRAFT') return null;
+  if (!ps?.alive || typeof match._unitStatsOf !== 'function') return null;
+  const units = match._unitStatsOf(ps);
+  if (!Array.isArray(units) || !units.length) return null;
+  return {
+    units: units.map((u) => ({
+      uid: u.uid,
+      maxHp: u.maxHp,
+      atk: u.atk,
+      def: u.def,
+      res: u.res,
+      interval: u.interval,
+      blockCnt: u.blockCnt,
+      rangeLen: Array.isArray(u.range) ? u.range.length : 0,
+    })),
+  };
+}
+
 function compactDetail(detail) {
   if (!detail || !detail.units) return null;
   return {
@@ -342,7 +376,7 @@ export class RoomSession {
           fields: this.collected,
           previous,
         };
-        if (this.compact) {
+        if (this.compact || this.teamObs) {
           out.bossId = match.bossId ?? null;
           let bossDmgRatio = 0;
           if (out.victory) {
@@ -356,6 +390,15 @@ export class RoomSession {
           }
           out.bossDmgRatio = bossDmgRatio;
         }
+        if (this.teamObs) {
+          out.hiddenReached = match.round >= match.gd.hiddenRound;
+          out.hiddenCleared = out.roundsPassed >= match.gd.hiddenRound;
+          out.reward_public = {
+            round: match.round,
+            players: match.publicView().players.map((p) => ({ seat: p.seat, lp: p.lp })),
+          };
+          out.settlement = this.summary;
+        }
         return out;
       }
       const ps = this._actor();
@@ -367,7 +410,7 @@ export class RoomSession {
       }
       if (ps.botControlled) throw Error('Policy seat unexpectedly automated');
       const pub = match.publicView();
-      const own = ps.privateView();
+      const own = this.teamObs ? fullOwn(ps) : ps.privateView();
       const phase = match.phase;
       let actions = actionsFor(match, ps, pub, own);
       if (this.rejected.size > 0) {
@@ -419,24 +462,108 @@ export class RoomSession {
         detail: this.detail,
         actions,
       };
-      if (this.compact) {
-        return {
-          ok: true,
-          decision_id: this.decision,
-          seat: ps.seat,
-          phase,
-          pub: compactPub(pub),
-          own: compactOwn(own),
-          detail: wireDetail,
-          cactions: compactActions(actions),
-        };
+      const outPub = this.compact ? compactPub(pub) : pub;
+      const outOwn = this.compact ? compactOwn(own) : own;
+      if (this.teamObs) {
+        outPub.players = pub.players;
+        outPub.bossPairs = pub.bossPairs;
+        outPub.teamLp = pub.teamLp;
+        outPub.draft = pub.draft
+          ? {
+              order: pub.draft.order,
+              turn: pub.draft.turn,
+              picks: pub.draft.picks,
+              skipsLeft: pub.draft.skipsLeft,
+            }
+          : null;
+        if (pub.sp && outPub.sp) {
+          Object.assign(outPub.sp, {
+            order: pub.sp.order,
+            turn: pub.sp.turn,
+            picks: pub.sp.picks,
+          });
+        }
       }
-      return { ...this.frame, previous };
+      const frame = this.compact
+        ? {
+            ok: true,
+            decision_id: this.decision,
+            seat: ps.seat,
+            phase,
+            pub: outPub,
+            own: outOwn,
+            detail: wireDetail,
+            cactions: compactActions(actions),
+          }
+        : { ...this.frame, pub: outPub, own: outOwn, previous };
+      if (this.teamObs) {
+        let teamDetails;
+        if (phase === 'PREP') {
+          const dkey = `${match.round}:${phase}`;
+          if (this._teamDetailKey !== dkey) {
+            this._teamDetailKey = dkey;
+            this._teamDetailCache = Array(match.order.length).fill(null);
+            this._teamOwnCache = Array(match.order.length).fill(null);
+          }
+          const prevAct = previous?.action?.t;
+          if (previous && (!LOCAL_PREP_ACTIONS.has(prevAct) || previous.seat !== ps.seat)) {
+            this._teamOwnCache = Array(match.order.length).fill(null);
+          } else if (
+            previous &&
+            Number.isInteger(previous.seat) &&
+            previous.seat >= 0 &&
+            previous.seat < match.order.length
+          ) {
+            this._teamOwnCache[previous.seat] = null;
+          }
+          if (
+            previous &&
+            Number.isInteger(previous.seat) &&
+            previous.seat >= 0 &&
+            previous.seat < match.order.length &&
+            previous.seat !== ps.seat
+          ) {
+            this._teamDetailCache[previous.seat] = null;
+          }
+          this._teamDetailCache[ps.seat] = wireDetail || compactTeamDetail(match, ps, phase);
+          teamDetails = match.order.map((p) => {
+            if (this._teamDetailCache[p.seat] === null) {
+              this._teamDetailCache[p.seat] = compactTeamDetail(match, p, phase);
+            }
+            return this._teamDetailCache[p.seat];
+          });
+          this._teamOwnCache[ps.seat] = this.compact ? outOwn : compactOwn(own);
+          frame.team = match.order.map((p) => {
+            if (this._teamOwnCache[p.seat] === null) {
+              this._teamOwnCache[p.seat] = compactOwn(fullOwn(p));
+            }
+            return { seat: p.seat, own: this._teamOwnCache[p.seat], detail: teamDetails[p.seat] };
+          });
+        } else {
+          this._teamDetailKey = null;
+          this._teamDetailCache = Array(match.order.length).fill(null);
+          this._teamOwnCache = Array(match.order.length).fill(null);
+          teamDetails = match.order.map((p) =>
+            p.seat === ps.seat ? wireDetail || compactTeamDetail(match, p, phase) : compactTeamDetail(match, p, phase)
+          );
+          frame.team = match.order.map((p) => ({
+            seat: p.seat,
+            own: p.seat === ps.seat ? (this.compact ? outOwn : compactOwn(own)) : compactOwn(fullOwn(p)),
+            detail: teamDetails[p.seat],
+          }));
+        }
+        frame.teamMeta = match.order.map((p) => ({
+          seat: p.seat,
+          ready: !!p.ready,
+          bossMate: match.bossMateView(p),
+        }));
+      }
+      return frame;
     }
     throw Error('Scheduler failed to reach next decision');
   }
 
-  reset(seed, requestedMode, version = null, compact = false, bossId = null) {
+  reset(seed, requestedMode, version = null, compact = false, bossId = null, teamObs = false) {
     if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) throw Error('Invalid seed');
     if (!ALL_MODES.includes(requestedMode)) throw Error('Invalid mode');
     if (version !== null && (!Number.isSafeInteger(version) || version < 0)) {
@@ -446,6 +573,7 @@ export class RoomSession {
     const seatCount = solo ? 1 : 4;
     this.policyVersion = version;
     this.compact = !!compact;
+    this.teamObs = !solo && (!!teamObs || process.env.STRONG_TEAM_OBS === '1');
     this.modeId = requestedMode;
     this.match?.dispose();
     this.cursor = 0;
@@ -460,6 +588,9 @@ export class RoomSession {
     this._cachedCompactDetail = null;
     this._cachedStatsRound = -1;
     this._cachedStatsSeat = -1;
+    this._teamDetailCache = Array(seatCount).fill(null);
+    this._teamDetailKey = null;
+    this._teamOwnCache = Array(seatCount).fill(null);
     this.rejected = new Set();
 
     this.scheduler = new VirtualScheduler({ instantCombat: true });
@@ -554,3 +685,5 @@ export class RoomSession {
     this.frame = null;
   }
 }
+
+export { compactOwn, compactPub, compactDetail, fullOwn };

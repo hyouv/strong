@@ -15,6 +15,7 @@ from .protocol import (
     WORKER_SCRIPT,
     expected_source,
     load_regulation_config,
+    parse_coop_modes,
     parse_solo_modes,
 )
 from .runtime import find_node, physical_first_cpus
@@ -40,6 +41,7 @@ __all__ = [
     "expected_source",
     "find_node",
     "load_regulation_config",
+    "parse_coop_modes",
     "parse_solo_modes",
     "physical_first_cpus",
 ]
