@@ -33,6 +33,7 @@ from .bc import (
 )
 from .catalog import GameCatalog, get_catalog
 from .codec import TYPE_BAND, TYPE_BAND_SKIP, TYPE_BOND_GROUP, encode_frame
+from .distributional import auxiliary_loss, two_hot_loss
 from .model import PolicyConfig, StepMasks, StrongholdPolicyNet, amp_autocast, resolve_amp_dtype
 from .rollout import (
     LP_LOSS_MODES,
@@ -114,6 +115,9 @@ class PPOConfig:
     distill_coef: float = 0.0          # 0 disables distillation entirely (recipe unchanged)
     distill_self_coef: float = -1.0    # coefficient for the self-distillation group (<0 reuses distill_coef)
     distill_teacher_boss: str = ""     # empty routes every row to the self reference
+    # Representation & co-op stability extensions (disabled by default for solo parity)
+    aux_coef: float = 0.0              # multi-task auxiliary head weight (requires aux_* keys in rollout)
+    ref_huber_delta: float = 0.0       # >0 enables Huber KL anchor against ref_log_prob instead of L2
 
 
 @dataclass
@@ -160,6 +164,14 @@ def compute_critic_ppo_lr(
     return max(float(actor_lr), target) if critic_lr_mult >= 1.0 else target
 
 
+def _critic_parameters(model: StrongholdPolicyNet) -> list[nn.Parameter]:
+    """Return Critic parameters for either CoopPolicy (centralized critic) or solo StrongholdPolicyNet."""
+    if hasattr(model, "critic_head") and hasattr(model, "critic_encoder"):
+        prefixes = ("critic_encoder.", "critic_own_proj.", "critic_team_proj.", "critic_head.")
+        return [p for name, p in model.named_parameters() if name.startswith(prefixes)]
+    return list(model.value_head.parameters())
+
+
 def build_ppo_optimizer(
     model: StrongholdPolicyNet,
     *,
@@ -167,12 +179,12 @@ def build_ppo_optimizer(
     critic_lr: float,
     weight_decay: float = 1e-4,
 ) -> torch.optim.AdamW:
-    """Build AdamW with disjoint `actor` (backbone + policy heads) and `critic` (`value_head`) groups."""
-    critic_params = list(model.value_head.parameters())
+    """Build AdamW with disjoint `actor` (backbone + policy heads) and `critic` groups."""
+    critic_params = _critic_parameters(model)
     critic_ids = {id(p) for p in critic_params}
     actor_params = [p for p in model.parameters() if id(p) not in critic_ids]
     if not critic_params or not actor_params:
-        raise RuntimeError("Model must expose non-empty actor and critic (value_head) parameter sets")
+        raise RuntimeError("Model must expose non-empty actor and critic parameter sets")
     param_groups = [
         {"name": "actor", "params": actor_params, "lr": float(lr)},
         {"name": "critic", "params": critic_params, "lr": float(critic_lr)},
@@ -966,13 +978,16 @@ def ppo_update(
 
     saved_req_grad: list[tuple[nn.Parameter, bool]] = []
     if critic_only:
-        critic_ids = {id(p) for p in model.value_head.parameters()}
+        critic_ids = {id(p) for p in _critic_parameters(model)}
         for p in model.parameters():
             saved_req_grad.append((p, p.requires_grad))
             p.requires_grad_(id(p) in critic_ids)
 
+    value_bins = getattr(model, "value_bins", None)
     sum_ploss = 0.0
     sum_vloss = 0.0
+    sum_aux_loss = 0.0
+    n_aux_batches = 0
     sum_ent = 0.0
     sum_explore_ent = 0.0
     sum_strat_ent = 0.0
@@ -1014,7 +1029,15 @@ def ppo_update(
                 old_lp = mb["old_log_prob"]
                 adv = mb["advantages"]
 
-                value_loss = nn.functional.mse_loss(out["value"], mb["returns"])
+                if "value_logits" in out and value_bins is not None:
+                    value_loss = two_hot_loss(out["value_logits"], mb["returns"], value_bins)
+                else:
+                    value_loss = nn.functional.mse_loss(out["value"], mb["returns"])
+                aux_loss = torch.zeros((), device=device)
+                if c.aux_coef > 0.0 and not critic_only and "aux_raw" in out and "aux_victory" in mb:
+                    aux_loss, _ = auxiliary_loss(out["aux_raw"], mb)
+                    sum_aux_loss += float(aux_loss.item())
+                    n_aux_batches += 1
                 ent_vec = out["entropy"]
                 entropy = ent_vec.mean()
                 substep_ent = (
@@ -1072,12 +1095,22 @@ def ppo_update(
                     ratio = log_ratio.exp()
                     surr1 = ratio * adv
                     surr2 = ratio.clamp(1.0 - c.clip_eps, 1.0 + c.clip_eps) * adv
-                    policy_loss = -torch.min(surr1, surr2).mean()
-                    kl_bc = (
-                        0.5 * ((new_lp - mb["ref_log_prob"]) ** 2).mean()
-                        if c.kl_coef > 0
-                        else torch.zeros((), device=device)
-                    )
+                    p_weights = mb.get("policy_weight")
+                    if p_weights is not None:
+                        pw = p_weights.float()
+                        policy_loss = -(torch.min(surr1, surr2) * pw).sum() / pw.sum().clamp_min(1e-6)
+                    else:
+                        policy_loss = -torch.min(surr1, surr2).mean()
+                    if c.kl_coef > 0 and "ref_log_prob" in mb:
+                        diff = new_lp - mb["ref_log_prob"]
+                        if c.ref_huber_delta > 0.0:
+                            kl_bc = nn.functional.huber_loss(
+                                diff, torch.zeros_like(diff), delta=float(c.ref_huber_delta)
+                            )
+                        else:
+                            kl_bc = 0.5 * (diff ** 2).mean()
+                    else:
+                        kl_bc = torch.zeros((), device=device)
                     approx_kl = 0.5 * (log_ratio ** 2).mean()
                     clip_frac = ((ratio - 1.0).abs() > c.clip_eps).float().mean()
                     distill_loss = torch.zeros((), device=device)
@@ -1098,6 +1131,7 @@ def ppo_update(
                     loss = (
                         policy_loss
                         + c.vf_coef * value_loss
+                        + c.aux_coef * aux_loss
                         - c.ent_coef * weighted_entropy
                         - c.strategic_ent_coef * strat_ent_bonus
                         + c.kl_coef * kl_bc
@@ -1136,6 +1170,7 @@ def ppo_update(
     return {
         "policy_loss": sum_ploss / denom,
         "value_loss": sum_vloss / denom,
+        "aux_loss": sum_aux_loss / max(1, n_aux_batches),
         "explained_var": explained_var,
         "entropy": sum_ent / denom,
         "explore_entropy": sum_explore_ent / denom,

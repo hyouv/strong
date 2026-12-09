@@ -44,6 +44,7 @@ from .codec import (
     TYPE_COMMAND_CHOICE,
     TYPE_FREEZE,
     TYPE_INFO_READY,
+    TYPE_LEVEL_UP,
     TYPE_MOVE,
     TYPE_READY,
     NO_ARG,
@@ -60,6 +61,7 @@ STRATEGIC_ACTION_TYPES: frozenset[int] = frozenset(
         TYPE_BAND_SKIP,
         TYPE_CHOICE,
         TYPE_COMMAND_CHOICE,
+        TYPE_LEVEL_UP,
     }
 )
 
