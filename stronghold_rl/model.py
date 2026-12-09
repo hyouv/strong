@@ -37,6 +37,24 @@ from .codec import (
 )
 
 
+def inventory_positions(embedding: nn.Embedding, count: int) -> torch.Tensor:
+    """Stable base slot embeddings `[0..NUM_TOKENS-1]` plus sinusoidal overflow indices."""
+    base = embedding.weight
+    if count <= NUM_TOKENS:
+        return base[:count]
+    n = count - NUM_TOKENS
+    width = base.shape[1]
+    device = base.device
+    index = torch.arange(1, n + 1, device=device, dtype=torch.float32)[:, None]
+    half = width // 2
+    freq = torch.exp(torch.arange(half, device=device, dtype=torch.float32) * (-math.log(10000.0) / max(1, half)))
+    angles = index * freq[None]
+    extra = torch.zeros((n, width), device=device, dtype=base.dtype)
+    extra[:, 0 : 2 * half : 2] = torch.sin(angles).to(base.dtype)
+    extra[:, 1 : 2 * half : 2] = torch.cos(angles).to(base.dtype)
+    return torch.cat((base, extra), dim=0)
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     d_model: int = 128
@@ -308,19 +326,15 @@ class StrongholdPolicyNet(nn.Module):
 
         self._scale = 1.0 / math.sqrt(d)
 
-    def encode_tokens(
+    def _embed_own_tokens(
         self,
         cat_ids: torch.Tensor,    # [B, N, NUM_CAT_FIELDS]
         cont_feats: torch.Tensor, # [B, N, CONT_DIM]
-        valid_mask: torch.Tensor, # [B, N] bool
     ) -> torch.Tensor:
-        """Run isolated embeddings + Transformer encoder -> [B, N, d_model]."""
-        B, N, _ = cat_ids.shape
-        device = cat_ids.device
-        slots = torch.arange(N, device=device).unsqueeze(0).expand(B, N)
-
+        """Compute isolated categorical + continuous + positional input embeddings `[B, N, d_model]`."""
+        N = cat_ids.shape[1]
         seg = self.seg_emb(cat_ids[:, :, CAT_SEG])
-        pos = self.slot_emb(slots)
+        pos = inventory_positions(self.slot_emb, N).unsqueeze(0)
         ent = self.entity_emb(cat_ids[:, :, CAT_ENTITY])
         eq_ids = cat_ids[:, :, CAT_EQUIP0 : CAT_EQUIP0 + MAX_EQUIP_SLOTS]
         eq_valid = (eq_ids > 0).unsqueeze(-1)
@@ -331,10 +345,25 @@ class StrongholdPolicyNet(nn.Module):
         direction = self.dir_emb(cat_ids[:, :, CAT_DIR])
         bond_prior = self.bond_prior_proj(self.entity_bond_table[cat_ids[:, :, CAT_ENTITY]])
         cont = self.cont_proj(cont_feats)
+        return self.in_drop(self.in_norm(seg + pos + ent + eq + band + bond + stage + direction + bond_prior + cont))
 
-        x = self.in_drop(self.in_norm(seg + pos + ent + eq + band + bond + stage + direction + bond_prior + cont))
+    def encode_tokens(
+        self,
+        cat_ids: torch.Tensor,    # [B, N, NUM_CAT_FIELDS]
+        cont_feats: torch.Tensor, # [B, N, CONT_DIM]
+        valid_mask: torch.Tensor, # [B, N] bool
+        *,
+        compute_value: bool = True,
+    ) -> torch.Tensor:
+        """Run isolated embeddings + Transformer encoder -> [B, N, d_model]."""
+        _ = compute_value
+        x = self._embed_own_tokens(cat_ids, cont_feats)
         h = self.encoder(x, src_key_padding_mask=~valid_mask)
         return self.out_drop(self.out_norm(h))
+
+    def predict_values(self, g_val: torch.Tensor) -> torch.Tensor:
+        """Predict scalar state values `[B]` from `VALUE_CLS_IDX` representation."""
+        return self.value_head(g_val).squeeze(-1).float()
 
     @torch.no_grad()
     def act_batch_tensors(
@@ -348,6 +377,7 @@ class StrongholdPolicyNet(nn.Module):
         temperature: float = 1.0,
         device: torch.device | str = "cpu",
         amp_bf16: bool = False,
+        compute_value: bool = True,
     ) -> dict[str, Any]:
         """Fully vectorized batched Transformer forward + 4-step autoregressive pointer decoding.
 
@@ -381,11 +411,16 @@ class StrongholdPolicyNet(nn.Module):
         ar = torch.arange(B, device=device)
 
         with amp_autocast(device, amp_bf16):
-            h_all = self.encode_tokens(cat_dev, cont_dev, valid_dev)    # [B, N, D]
-            g_pol_all = h_all[:, POLICY_CLS_IDX]                        # [B, D]
-            g_val_all = h_all[:, VALUE_CLS_IDX]                         # [B, D]
-            values_all = self.value_head(g_val_all).squeeze(-1).float() # [B]
-            type_logits_all = self.type_head(g_pol_all)                 # [B, NUM_ACTION_TYPES]
+            h_all = self.encode_tokens(cat_dev, cont_dev, valid_dev, compute_value=compute_value)  # [B, N, D]
+            g_pol_all = h_all[:, POLICY_CLS_IDX]                                                    # [B, D]
+            g_val_all = h_all[:, VALUE_CLS_IDX]                                                     # [B, D]
+            if compute_value:
+                values_all = self.predict_values(g_val_all)                                         # [B]
+            else:
+                values_all = torch.zeros(B, dtype=torch.float32, device=device)
+            type_logits_all = self.type_head(g_pol_all)                                             # [B, NUM_ACTION_TYPES]
+
+        N = int(h_all.shape[1])
 
         # ---- Step 1: Action Type -------------------------------------------
         type_mask_cpu = torch.zeros((B, NUM_ACTION_TYPES), dtype=torch.bool)
@@ -405,7 +440,7 @@ class StrongholdPolicyNet(nn.Module):
         a_type_list: list[int] = a_type_dev.cpu().tolist()
 
         # ---- Step 2: Source Entity Pointer or Band Choice ------------------
-        src_mask_cpu = torch.zeros((B, NUM_TOKENS), dtype=torch.bool)
+        src_mask_cpu = torch.zeros((B, N), dtype=torch.bool)
         has_src_cpu = torch.zeros(B, dtype=torch.bool)
         band_mask_cpu = torch.zeros((B, self.num_bands), dtype=torch.bool)
         has_band_cpu = torch.zeros(B, dtype=torch.bool)
@@ -429,7 +464,7 @@ class StrongholdPolicyNet(nn.Module):
         a_tgt_list = [NO_ARG] * B
         a_opt_list = [NO_ARG] * B
 
-        tgt_mask_cpu = torch.zeros((B, NUM_TOKENS), dtype=torch.bool)
+        tgt_mask_cpu = torch.zeros((B, N), dtype=torch.bool)
         has_tgt_cpu = torch.zeros(B, dtype=torch.bool)
         opt_mask_cpu = torch.zeros((B, NUM_SUB_OPTS), dtype=torch.bool)
         has_opt_cpu = torch.zeros(B, dtype=torch.bool)
@@ -697,9 +732,10 @@ class StrongholdPolicyNet(nn.Module):
         ar = torch.arange(B, device=cat_ids.device)
 
         h = self.encode_tokens(cat_ids, cont_feats, valid_mask)  # [B, N, D]
+        N = h.shape[1]
         g_pol = h[:, POLICY_CLS_IDX]                             # [B, D]
         g_val = h[:, VALUE_CLS_IDX]                              # [B, D]
-        values = self.value_head(g_val).squeeze(-1).float()      # [B]
+        values = self.predict_values(g_val)                      # [B]
 
         # Step 1: Action Type
         type_logits = self.type_head(g_pol)
@@ -712,7 +748,7 @@ class StrongholdPolicyNet(nn.Module):
         src_keys = self.src_key_proj(h)  # [B, N, D]
         src_logits = torch.einsum("bd,bnd->bn", ctx1, src_keys) * self._scale
         src_lp_all, src_ent = _masked_log_softmax_and_entropy(src_logits, src_mask, active=has_src)
-        safe_src = a_src.clamp(min=0, max=NUM_TOKENS - 1)
+        safe_src = a_src.clamp(min=0, max=N - 1)
         lp_src = src_lp_all[ar, safe_src] * has_src.to(lp_type.dtype)
 
         band_logits = self.band_head(ctx1)
@@ -726,7 +762,7 @@ class StrongholdPolicyNet(nn.Module):
         tgt_keys = self.tgt_key_proj(h)
         tgt_logits = torch.einsum("bd,bnd->bn", ctx2, tgt_keys) * self._scale
         tgt_lp_all, tgt_ent = _masked_log_softmax_and_entropy(tgt_logits, tgt_mask, active=has_tgt)
-        safe_tgt = a_tgt.clamp(min=0, max=NUM_TOKENS - 1)
+        safe_tgt = a_tgt.clamp(min=0, max=N - 1)
         lp_tgt = tgt_lp_all[ar, safe_tgt] * has_tgt.to(lp_type.dtype)
 
         # Step 4: Sub-option (Direction for MOVE, Replace Slot for EQUIP)
@@ -769,8 +805,15 @@ class StrongholdPolicyNet(nn.Module):
                 "dist_opt": opt_lp_all,
             }
 
+        extras: dict[str, torch.Tensor] = {}
+        if hasattr(self, "predict_value_logits"):
+            extras["value_logits"] = self.predict_value_logits()
+        if hasattr(self, "predict_aux"):
+            extras["aux_raw"] = self.predict_aux(g_val)
+
         return {
             **dists,
+            **extras,
             "log_prob": joint_lp,
             "bc_loss": bc_loss,
             "entropy": joint_ent,
